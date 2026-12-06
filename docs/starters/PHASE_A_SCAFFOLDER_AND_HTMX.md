@@ -131,8 +131,8 @@ Apply across every slice in Phase A:
 
 ## Verification Checklist Before Closing Phase A
 
-- [ ] `go test -race ./...` green (including `starters/smoke_test.go`)
-- [ ] `go vet ./...` green
-- [ ] Generated `minimal` (`htmx` and `headless`) OpenAPI specs are identical on `/api/v1/*` and free of HTML routes
-- [ ] Security audit verified: HTML CSP `script-src 'self'`, CSRF enforced on browser mutations, open-redirect blocked on `RequireAuth`, template auto-escaping verified against XSS
-- [ ] Update [ROADMAP.md](./ROADMAP.md) Phase A status to **Done** and draft `PHASE_B_DTC_STARTER.md`
+- [x] `go test -race ./...` green (including `starters/smoke_test.go`)
+- [x] `go vet ./...` green
+- [x] Generated `minimal` (`htmx` and `headless`) OpenAPI specs are identical on `/api/v1/*` and free of HTML routes
+- [x] Security audit verified: HTML CSP `script-src 'self'`, CSRF enforced on browser mutations, open-redirect blocked on `RequireAuth`, template auto-escaping verified against XSS
+- [x] Update [ROADMAP.md](./ROADMAP.md) Phase A status to **Done** and draft `PHASE_B_DTC_STARTER.md`

@@ -1,0 +1,131 @@
+package main
+
+import (
+	"context"
+	"net/http"
+
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/api/pagination"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/middleware"
+)
+
+// ListNotesRequest holds query parameters for GET /api/v1/notes.
+type ListNotesRequest struct {
+	pagination.OffsetParams
+	Status string `query:"status" validate:"oneof=draft active archived"`
+	Sort   string `query:"sort"`
+}
+
+// NoteIDRequest holds the path parameter for single-note endpoints.
+type NoteIDRequest struct {
+	ID string `path:"id" validate:"required"`
+}
+
+// HealthResponse is returned by GET /healthz.
+type HealthResponse struct {
+	Status string `json:"status"`
+}
+
+// RegisterRoutes mounts /healthz, the headless /api/v1/notes JSON API, and any
+// template-specific web routes (no-op for headless, HTMX UI for htmx).
+func (n *NotesApp) RegisterRoutes(r *api.Router) error {
+	if err := api.Get(r, "/healthz", func(context.Context, api.Empty) (HealthResponse, error) {
+		return HealthResponse{Status: "ok"}, nil
+	},
+		api.WithName("healthz"),
+		api.WithSummary("Liveness and readiness probe"),
+		api.WithTags("system"),
+	); err != nil {
+		return err
+	}
+
+	v1 := r.Group("/api/v1", session.RequireAuth())
+
+	if err := api.Get(v1, "/notes", n.handleListAPI,
+		api.WithName("notes.list"),
+		api.WithSummary("List the authenticated user's notes"),
+		api.WithTags("notes"),
+		api.WithRouteMiddleware(middleware.ETag()),
+	); err != nil {
+		return err
+	}
+
+	if err := api.Post(v1, "/notes", n.handleCreateAPI,
+		api.WithName("notes.create"),
+		api.WithSummary("Create a new note"),
+		api.WithTags("notes"),
+		api.WithStatus(http.StatusCreated),
+	); err != nil {
+		return err
+	}
+
+	if err := api.Get(v1, "/notes/{id}", n.handleGetAPI,
+		api.WithName("notes.get"),
+		api.WithSummary("Retrieve a note by ID"),
+		api.WithTags("notes"),
+	); err != nil {
+		return err
+	}
+
+	if err := api.Patch(v1, "/notes/{id}", n.handleUpdateAPI,
+		api.WithName("notes.update"),
+		api.WithSummary("Update an existing note"),
+		api.WithTags("notes"),
+	); err != nil {
+		return err
+	}
+
+	if err := api.Delete(v1, "/notes/{id}", n.handleDeleteAPI,
+		api.WithName("notes.delete"),
+		api.WithSummary("Delete a note"),
+		api.WithTags("notes"),
+	); err != nil {
+		return err
+	}
+
+	return n.registerWebRoutes(r)
+}
+
+func (n *NotesApp) handleListAPI(ctx context.Context, req ListNotesRequest) (pagination.OffsetPage[Note], error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok {
+		return pagination.OffsetPage[Note]{}, api.Unauthorized("authentication required")
+	}
+	return n.ListNotesForOwner(ctx, actor.ID, req.Status, req.Sort, req.Page, req.PageSize)
+}
+
+func (n *NotesApp) handleCreateAPI(ctx context.Context, req CreateNoteInput) (Note, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok {
+		return Note{}, api.Unauthorized("authentication required")
+	}
+	return n.CreateNote(ctx, actor.ID, req)
+}
+
+func (n *NotesApp) handleGetAPI(ctx context.Context, req NoteIDRequest) (Note, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok {
+		return Note{}, api.Unauthorized("authentication required")
+	}
+	return n.GetNoteForActor(ctx, actor, req.ID)
+}
+
+func (n *NotesApp) handleUpdateAPI(ctx context.Context, req UpdateNoteInput) (Note, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok {
+		return Note{}, api.Unauthorized("authentication required")
+	}
+	return n.UpdateNoteForActor(ctx, actor, req)
+}
+
+func (n *NotesApp) handleDeleteAPI(ctx context.Context, req NoteIDRequest) (api.Empty, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok {
+		return api.Empty{}, api.Unauthorized("authentication required")
+	}
+	if err := n.DeleteNoteForActor(ctx, actor, req.ID); err != nil {
+		return api.Empty{}, err
+	}
+	return api.Empty{}, nil
+}

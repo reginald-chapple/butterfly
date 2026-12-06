@@ -1,0 +1,34 @@
+{{ define "note_form" }}
+<form id="note-form" class="bf-card" method="post" action="/notes" hx-post="/notes" hx-target="#notes-list" hx-swap="afterbegin">
+  {{ csrfField .CSRFToken }}
+  <h2>New Note</h2>
+  {{ if .Errors.Detail }}
+    <div class="bf-alert bf-alert-error" role="alert">{{ .Errors.Detail }}</div>
+  {{ end }}
+
+  <div class="bf-field">
+    <label for="note-title">Title</label>
+    <input id="note-title" name="title" type="text" class="bf-input{{ if hasError .Errors "title" }} is-invalid{{ end }}" value="{{ .Data.Title }}" placeholder="What needs doing?">
+    {{ if hasError .Errors "title" }}
+      <span class="bf-field-error">{{ firstError .Errors "title" }}</span>
+    {{ end }}
+  </div>
+
+  <div class="bf-field">
+    <label for="note-body">Body</label>
+    <textarea id="note-body" name="body" rows="3" class="bf-textarea{{ if hasError .Errors "body" }} is-invalid{{ end }}" placeholder="Optional details...">{{ .Data.Body }}</textarea>
+    {{ if hasError .Errors "body" }}
+      <span class="bf-field-error">{{ firstError .Errors "body" }}</span>
+    {{ end }}
+  </div>
+
+  <div class="bf-row">
+    <select name="status" class="bf-select" aria-label="Status">
+      <option value="active"{{ if eq .Data.Status "active" }} selected{{ end }}>Active</option>
+      <option value="draft"{{ if eq .Data.Status "draft" }} selected{{ end }}>Draft</option>
+      <option value="archived"{{ if eq .Data.Status "archived" }} selected{{ end }}>Archived</option>
+    </select>
+    <button type="submit" class="bf-btn">Add note</button>
+  </div>
+</form>
+{{ end }}

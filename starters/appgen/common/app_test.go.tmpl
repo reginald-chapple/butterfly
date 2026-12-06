@@ -1,0 +1,23 @@
+package [[ .PackageName ]]_test
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+
+	"[[ .ButterflyModule ]]/testkit"
+	[[ .PackageName ]] "[[ .ImportPath ]]"
+)
+
+func TestAppStatusEndpoint(t *testing.T) {
+	t.Parallel()
+
+	ta := testkit.NewTestApp(t, testkit.WithApps([[ .PackageName ]].New()))
+
+	type statusResp = [[ .PackageName ]].StatusResponse
+	got, resp := testkit.Get[statusResp](t, ta.Client(), "/api/v1/[[ .AppName ]]/status")
+	resp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, "[[ .AppName ]]", got.App)
+	assert.Equal(t, "ok", got.Status)
+}

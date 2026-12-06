@@ -1,0 +1,16 @@
+package [[ .PackageName ]]
+
+import (
+	"net/http"
+
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/web/htmx"
+)
+
+func (a *App) registerWebRoutes(r *api.Router) error {
+	web := r.Group("/[[ .AppName ]]", htmx.SecurityHeaders()).ExcludeOpenAPI()
+	return web.HandleFunc(http.MethodGet, "/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", htmx.ContentTypeHTML)
+		_, _ = w.Write([]byte(`<section class="bf-card"><h1>[[ .Title ]]</h1><p>HTMX view ready for [[ .AppName ]].</p></section>`))
+	}, api.WithName("web.[[ .AppName ]].index"))
+}

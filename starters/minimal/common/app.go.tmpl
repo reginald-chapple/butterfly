@@ -1,0 +1,78 @@
+package main
+
+import (
+	"context"
+	"strings"
+
+	"[[ .ButterflyModule ]]/admin"
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/cache"
+	"[[ .ButterflyModule ]]/cli"
+	"[[ .ButterflyModule ]]/mail"
+	"[[ .ButterflyModule ]]/openapi"
+	"[[ .ButterflyModule ]]/realtime"
+	"[[ .ButterflyModule ]]/storage"
+	"[[ .ButterflyModule ]]/tasks"
+)
+
+// AppModules wires Butterfly's built-in batteries together with this project's
+// NotesApp so the CLI binary and testkit suites run the exact same app graph.
+func AppModules(notesApp *NotesApp, authOpts ...auth.Option) []app.App {
+	if notesApp == nil {
+		notesApp = NewNotesApp()
+	}
+	authOptions := append([]auth.Option{auth.WithIssuer("[[ .ProjectName ]]")}, authOpts...)
+	return []app.App{
+		auth.NewApp(authOptions...),
+		tasks.NewApp(),
+		mail.NewApp(),
+		storage.NewApp(storage.WithMountLocalHandler("/storage")),
+		cache.NewApp(),
+		realtime.NewApp(realtime.WithTopicAuthorizer(func(_ context.Context, actor *identity.Identity, topic string) bool {
+			return actor != nil && actor.IsActive() && strings.HasPrefix(topic, "notes:public:")
+		})),
+		admin.NewApp(admin.WithSiteOptions(admin.WithTitle("[[ .Title ]] Admin"))),
+		notesApp,
+	}
+}
+
+// AppOpenAPIConfig returns the OpenAPI 3.1 metadata and security schemes for
+// zero-drift Flutter (Dart) and Angular (TypeScript) client generation.
+func AppOpenAPIConfig() openapi.Config {
+	return openapi.Config{
+		Title:       "[[ .Title ]] API",
+		Version:     "0.1.0",
+		Description: "Single-binary Butterfly application with headless OpenAPI 3.1 JSON API and Ory-inspired auth.",
+		Servers: []openapi.Server{
+			{URL: "http://127.0.0.1:8080", Description: "Local development server"},
+		},
+		SpecPath: "/openapi.json",
+		SecuritySchemes: map[string]*openapi.SecurityScheme{
+			"bearerAuth": {
+				Type:         "http",
+				Scheme:       "bearer",
+				BearerFormat: "JWT",
+				Description:  "API mode: opaque session token or tokenized JWT via Authorization: Bearer <token>",
+			},
+			"sessionCookie": {
+				Type:        "apiKey",
+				In:          "cookie",
+				Name:        "bf_session",
+				Description: "Browser mode: HttpOnly session cookie paired with X-CSRF-Token header",
+			},
+		},
+	}
+}
+
+// AppCLIOptions builds the Cobra management CLI options for this project.
+func AppCLIOptions(notesApp *NotesApp, authOpts ...auth.Option) cli.Options {
+	return cli.Options{
+		Name:        "[[ .ProjectName ]]",
+		Description: "[[ .Title ]] — built with Butterfly",
+		Version:     "0.1.0",
+		Apps:        AppModules(notesApp, authOpts...),
+		OpenAPI:     AppOpenAPIConfig(),
+	}
+}

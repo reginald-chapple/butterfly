@@ -1,0 +1,278 @@
+package main
+
+import (
+	"embed"
+	"errors"
+	"io/fs"
+	"net/http"
+	"strings"
+
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/web/htmx"
+)
+
+//go:embed templates
+var embeddedTemplates embed.FS
+
+type authFormData struct {
+	Email string
+	Next  string
+}
+
+type noteFormData struct {
+	Title  string
+	Body   string
+	Status string
+}
+
+type notesPageData struct {
+	Notes []Note
+	Form  noteFormData
+}
+
+func (n *NotesApp) registerWebRoutes(r *api.Router) error {
+	if err := htmx.MountStatic(r, "/static"); err != nil {
+		return err
+	}
+
+	tmplFS, err := fs.Sub(embeddedTemplates, "templates")
+	if err != nil {
+		return err
+	}
+	renderer, err := htmx.NewRenderer(tmplFS)
+	if err != nil {
+		return err
+	}
+
+	web := r.Group("", htmx.SecurityHeaders()).ExcludeOpenAPI()
+
+	if err := web.HandleFunc(http.MethodGet, "/", func(w http.ResponseWriter, req *http.Request) {
+		if _, ok := session.IdentityFromContext(req.Context()); ok {
+			htmx.Redirect(w, req, "/notes")
+			return
+		}
+		htmx.Redirect(w, req, "/login")
+	}, api.WithName("web.home")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodGet, "/login", func(w http.ResponseWriter, req *http.Request) {
+		if _, ok := session.IdentityFromContext(req.Context()); ok {
+			htmx.Redirect(w, req, "/notes")
+			return
+		}
+		pd := htmx.NewPageData(req, "Sign in", authFormData{
+			Next: htmx.SafeRedirectTarget(req.URL.Query().Get("next"), "/notes"),
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/login.html", pd)
+	}, api.WithName("web.login.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/login", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		email := strings.TrimSpace(req.PostForm.Get("email"))
+		password := req.PostForm.Get("password")
+		next := htmx.SafeRedirectTarget(req.PostForm.Get("next"), "/notes")
+
+		res, err := n.flows.Login(req.Context(), email, password, false, session.IssueOptions{
+			UserAgent: req.UserAgent(),
+		})
+		if err != nil {
+			pd := htmx.NewPageData(req, "Sign in", authFormData{Email: email, Next: next})
+			pd.Errors = htmx.FormErrors{
+				Detail: "Invalid email or password.",
+				Status: http.StatusUnprocessableEntity,
+			}
+			_ = renderer.RenderPage(w, req, http.StatusUnprocessableEntity, "pages/login.html", pd)
+			return
+		}
+
+		n.sessions.SetBrowserCookies(w, res.Session)
+		htmx.Redirect(w, req, next)
+	}, api.WithName("web.login.submit")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodGet, "/register", func(w http.ResponseWriter, req *http.Request) {
+		if _, ok := session.IdentityFromContext(req.Context()); ok {
+			htmx.Redirect(w, req, "/notes")
+			return
+		}
+		pd := htmx.NewPageData(req, "Create account", authFormData{})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/register.html", pd)
+	}, api.WithName("web.register.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/register", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		email := strings.TrimSpace(req.PostForm.Get("email"))
+		password := req.PostForm.Get("password")
+
+		res, err := n.flows.Register(req.Context(), email, password, nil, false, session.IssueOptions{
+			UserAgent: req.UserAgent(),
+		})
+		if err != nil {
+			pd := htmx.NewPageData(req, "Create account", authFormData{Email: email})
+			switch {
+			case errors.Is(err, identity.ErrDuplicateIdentifier):
+				pd.Errors = htmx.FormErrors{
+					Detail: "An account with that email already exists.",
+					Status: http.StatusUnprocessableEntity,
+					Fields: map[string][]string{"email": {"already registered"}},
+				}
+			case errors.Is(err, flow.ErrWeakPassword):
+				pd.Errors = htmx.FormErrors{
+					Detail: "Please choose a stronger password (at least 8 characters).",
+					Status: http.StatusUnprocessableEntity,
+					Fields: map[string][]string{"password": {"must be at least 8 characters"}},
+				}
+			default:
+				pd.Errors = htmx.FormErrors{
+					Detail: "Please provide a valid email and password.",
+					Status: http.StatusUnprocessableEntity,
+				}
+			}
+			_ = renderer.RenderPage(w, req, http.StatusUnprocessableEntity, "pages/register.html", pd)
+			return
+		}
+
+		n.sessions.SetBrowserCookies(w, res.Session)
+		htmx.Redirect(w, req, "/notes")
+	}, api.WithName("web.register.submit")); err != nil {
+		return err
+	}
+
+	authed := web.Group("", htmx.RequireAuth("/login"))
+
+	if err := authed.HandleFunc(http.MethodPost, "/logout", func(w http.ResponseWriter, req *http.Request) {
+		if sess, ok := session.SessionFromContext(req.Context()); ok && sess != nil && sess.ID != "" {
+			_ = n.sessions.Revoke(req.Context(), sess.ID)
+		}
+		n.sessions.ClearBrowserCookies(w)
+		htmx.Redirect(w, req, "/login")
+	}, api.WithName("web.logout")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodGet, "/notes", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		page, err := n.ListNotesForOwner(req.Context(), actor.ID, "", "-created_at", 1, 50)
+		if err != nil {
+			http.Error(w, "failed to load notes", http.StatusInternalServerError)
+			return
+		}
+		pd := htmx.NewPageData(req, "Notes", notesPageData{
+			Notes: page.Items,
+			Form:  noteFormData{Status: "active"},
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/notes.html", pd)
+	}, api.WithName("web.notes.index")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodPost, "/notes", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		actor, _ := session.IdentityFromContext(req.Context())
+		in := CreateNoteInput{
+			Title:  req.PostForm.Get("title"),
+			Body:   req.PostForm.Get("body"),
+			Status: req.PostForm.Get("status"),
+		}
+		created, err := n.CreateNote(req.Context(), actor.ID, in)
+		if err != nil {
+			pd := htmx.NewPageData(req, "Notes", noteFormData{
+				Title:  in.Title,
+				Body:   in.Body,
+				Status: in.Status,
+			})
+			pd.Errors = htmx.ExtractFormErrors(err)
+			if htmx.IsHTMX(req) {
+				htmx.SetRetarget(w, "#note-form")
+				htmx.SetReswap(w, "outerHTML")
+				_ = renderer.RenderValidationError(w, req, "partials/note_form.html", "note_form", pd, err)
+				return
+			}
+			page, _ := n.ListNotesForOwner(req.Context(), actor.ID, "", "-created_at", 1, 50)
+			pd.Data = notesPageData{
+				Notes: page.Items,
+				Form:  noteFormData{Title: in.Title, Body: in.Body, Status: in.Status},
+			}
+			_ = renderer.RenderPage(w, req, htmx.ValidationStatus(err), "pages/notes.html", pd)
+			return
+		}
+
+		if !htmx.IsHTMX(req) {
+			htmx.Redirect(w, req, "/notes")
+			return
+		}
+
+		htmx.SetToast(w, "success", "Note created")
+		pd := htmx.NewPageData(req, "Notes", created)
+		_ = renderer.RenderPartial(w, req, http.StatusCreated, "partials/note_item.html", "note_item_created", pd)
+	}, api.WithName("web.notes.create")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodPost, "/notes/{id}/toggle", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		id := req.PathValue("id")
+		existing, err := n.GetNoteForActor(req.Context(), actor, id)
+		if err != nil {
+			http.Error(w, "note not found", http.StatusNotFound)
+			return
+		}
+		nextStatus := "archived"
+		if existing.Status == "archived" {
+			nextStatus = "active"
+		}
+		updated, err := n.UpdateNoteForActor(req.Context(), actor, UpdateNoteInput{
+			ID:     id,
+			Status: &nextStatus,
+		})
+		if err != nil {
+			http.Error(w, "could not update note", http.StatusInternalServerError)
+			return
+		}
+		if !htmx.IsHTMX(req) {
+			htmx.Redirect(w, req, "/notes")
+			return
+		}
+		htmx.SetToast(w, "info", "Status updated to "+updated.Status)
+		pd := htmx.NewPageData(req, "Notes", updated)
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/note_item.html", "note_item", pd)
+	}, api.WithName("web.notes.toggle")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodDelete, "/notes/{id}", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		if err := n.DeleteNoteForActor(req.Context(), actor, req.PathValue("id")); err != nil {
+			http.Error(w, "note not found", http.StatusNotFound)
+			return
+		}
+		if !htmx.IsHTMX(req) {
+			htmx.Redirect(w, req, "/notes")
+			return
+		}
+		htmx.SetToast(w, "info", "Note deleted")
+		w.WriteHeader(http.StatusOK)
+	}, api.WithName("web.notes.delete")); err != nil {
+		return err
+	}
+
+	return nil
+}

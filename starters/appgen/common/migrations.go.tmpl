@@ -1,0 +1,25 @@
+package [[ .PackageName ]]
+
+import "[[ .ButterflyModule ]]/db/migrate"
+
+// RegisterMigrations registers the SQLite + PostgreSQL compatible schema migrations
+// owned by the [[ .AppName ]] app.
+func (a *App) RegisterMigrations(r *migrate.Registry) error {
+	return r.Register(migrate.Migration{
+		App:         "[[ .AppName ]]",
+		ID:          "0001_initial",
+		Description: "initial [[ .AppName ]] schema",
+		UpSQL: migrate.SQL{
+			Shared: `
+CREATE TABLE IF NOT EXISTS [[ .TablePrefix ]]_items (
+	id         TEXT PRIMARY KEY,
+	name       TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+`,
+		},
+		DownSQL: migrate.SQL{
+			Shared: `DROP TABLE IF EXISTS [[ .TablePrefix ]]_items;`,
+		},
+	})
+}

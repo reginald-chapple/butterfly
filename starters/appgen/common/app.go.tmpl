@@ -1,0 +1,62 @@
+package [[ .PackageName ]]
+
+import (
+	"context"
+	"fmt"
+
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/db"
+	"[[ .ButterflyModule ]]/db/migrate"
+)
+
+// StatusResponse is returned by GET /api/v1/[[ .AppName ]]/status.
+type StatusResponse struct {
+	App    string `json:"app"`
+	Status string `json:"status"`
+}
+
+// App is a pluggable Butterfly domain module for [[ .AppName ]].
+type App struct {
+	db *db.DB
+}
+
+var (
+	_ app.App            = (*App)(nil)
+	_ app.Initializer    = (*App)(nil)
+	_ migrate.Registrar  = (*App)(nil)
+	_ api.RouteRegistrar = (*App)(nil)
+)
+
+// New constructs a new [[ .AppName ]] app module.
+func New() *App {
+	return &App{}
+}
+
+// Name returns "[[ .AppName ]]".
+func (a *App) Name() string { return "[[ .AppName ]]" }
+
+// Init resolves shared framework dependencies from Butterfly's Engine container.
+func (a *App) Init(_ context.Context, e *app.Engine) error {
+	database, ok := app.Resolve[*db.DB](e)
+	if !ok {
+		return fmt.Errorf("[[ .AppName ]] app requires *db.DB")
+	}
+	a.db = database
+	return nil
+}
+
+// RegisterRoutes mounts the [[ .AppName ]] JSON API endpoints and optional web routes.
+func (a *App) RegisterRoutes(r *api.Router) error {
+	v1 := r.Group("/api/v1/[[ .AppName ]]")
+	if err := api.Get(v1, "/status", func(context.Context, api.Empty) (StatusResponse, error) {
+		return StatusResponse{App: a.Name(), Status: "ok"}, nil
+	},
+		api.WithName("[[ .AppName ]].status"),
+		api.WithSummary("Check [[ .AppName ]] module health"),
+		api.WithTags("[[ .AppName ]]"),
+	); err != nil {
+		return err
+	}
+	return a.registerWebRoutes(r)
+}

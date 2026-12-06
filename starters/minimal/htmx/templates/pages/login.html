@@ -1,0 +1,27 @@
+{{ define "content" }}
+<div class="bf-container-sm">
+  <div class="bf-card">
+    <h1>Sign in</h1>
+    <p class="bf-muted">Use the seeded demo account (<code>demo@example.com</code> / <code>butterfly-demo-password</code>) or create a new account.</p>
+
+    {{ if .Errors.Detail }}
+      <div class="bf-alert bf-alert-error" role="alert">{{ .Errors.Detail }}</div>
+    {{ end }}
+
+    <form method="post" action="/login">
+      <input type="hidden" name="next" value="{{ .Data.Next }}">
+      <div class="bf-field">
+        <label for="login-email">Email</label>
+        <input id="login-email" name="email" type="email" required class="bf-input" value="{{ .Data.Email }}" autocomplete="email">
+      </div>
+      <div class="bf-field">
+        <label for="login-password">Password</label>
+        <input id="login-password" name="password" type="password" required class="bf-input" autocomplete="current-password">
+      </div>
+      <button type="submit" class="bf-btn">Sign in</button>
+    </form>
+
+    <p class="bf-muted">New here? <a href="/register">Create an account</a></p>
+  </div>
+</div>
+{{ end }}

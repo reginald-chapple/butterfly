@@ -1,4 +1,4 @@
-.PHONY: test test-race test-postgres vet fmt lint tidy clean
+.PHONY: test test-race test-postgres vet fmt lint tidy build-cli clean
 
 GO ?= go
 PACKAGES ?= ./...
@@ -40,6 +40,10 @@ lint:
 tidy:
 	$(GO) mod tidy
 
+## build-cli: Build the standalone butterfly scaffolder CLI binary
+build-cli:
+	$(GO) build -o bin/butterfly ./cmd/butterfly
+
 ## clean: Remove build and coverage artifacts
 clean:
-	rm -f coverage.out coverage.html
+	rm -rf bin/ coverage.out coverage.html

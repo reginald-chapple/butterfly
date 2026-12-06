@@ -59,8 +59,8 @@ Every phase file must adhere to these five non-negotiable rules:
 
 | Phase | Level | Starter | Status | Detailed Spec File | Primary Focus |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Phase A** | Level 0 | `minimal` | Ready to Implement | [PHASE_A_SCAFFOLDER_AND_HTMX.md](./PHASE_A_SCAFFOLDER_AND_HTMX.md) | Global `cmd/butterfly` CLI (`startproject`, `startapp`, `starters`), `web/htmx` UI bridge, and Level 0 `minimal` starter (`htmx` + `headless`). |
-| **Phase B** | Level 1 | `dtc` | Planned | `PHASE_B_DTC_STARTER.md` | Core commerce primitives (`money`, `payments`, `holds`) + Branded DTC storefront (products/variants, guest-to-user cart, checkout, inventory holds, admin orders). |
+| **Phase A** | Level 0 | `minimal` | Done | [PHASE_A_SCAFFOLDER_AND_HTMX.md](./PHASE_A_SCAFFOLDER_AND_HTMX.md) | Global `cmd/butterfly` CLI (`startproject`, `startapp`, `starters`), `web/htmx` UI bridge, and Level 0 `minimal` starter (`htmx` + `headless`). |
+| **Phase B** | Level 1 | `dtc` | Ready to Implement | [PHASE_B_DTC_STARTER.md](./PHASE_B_DTC_STARTER.md) | Core commerce primitives (`money`, `payments`, `holds`) + Branded DTC storefront (products/variants, guest-to-user cart, checkout, inventory holds, admin orders). |
 | **Phase C** | Level 2 | `service` | Planned | `PHASE_C_SERVICE_STARTER.md` | `commerce/scheduling` (availability rules, buffers, timezones, atomic slot holds, packages) + customer slot picker & `auth/perm` staff schedule portal. |
 | **Phase D** | Level 3 | `food-delivery` | Planned | `PHASE_D_FOOD_DELIVERY_STARTER.md` | `commerce/dispatch` (dayparts, modifiers, prep throttling, delivery zones, KDS tickets, tips) + `realtime/` SSE live order tracker & Kitchen Display System. |
 | **Phase E+** | Horizon | *TBD* | Deferred | *(Created after Phase D)* | `digital`, `subscriptions`, `marketplace`, `hospitality`, `social`, `shopping-engine`, and additional `--template` flavors (`flutter`, `angular`, `htmx-templ`). |

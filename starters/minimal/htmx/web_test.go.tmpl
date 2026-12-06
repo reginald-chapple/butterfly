@@ -1,0 +1,95 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/web/htmx"
+)
+
+func TestHTMXAuthAndNotesFlow(t *testing.T) {
+	t.Parallel()
+
+	ta, _ := newTestStarter(t)
+
+	// 1. Unauthenticated GET /notes redirects to /login?next=%2Fnotes.
+	rec := httptest.NewRecorder()
+	ta.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/notes", nil))
+	assert.Equal(t, http.StatusSeeOther, rec.Code)
+	assert.Equal(t, "/login?next=%2Fnotes", rec.Header().Get("Location"))
+
+	// 2. Register via browser form -> sets HttpOnly session cookie + CSRF cookie.
+	regForm := url.Values{
+		"email":    {"webuser@example.com"},
+		"password": {"web-secret-password"},
+	}
+	regRec := httptest.NewRecorder()
+	regReq := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(regForm.Encode()))
+	regReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ta.Router().ServeHTTP(regRec, regReq)
+	assert.Equal(t, http.StatusSeeOther, regRec.Code)
+	assert.Equal(t, "/notes", regRec.Header().Get("Location"))
+
+	defCfg := session.DefaultConfig()
+	cookies := regRec.Result().Cookies()
+	var sessCookie, csrfCookie *http.Cookie
+	for _, ck := range cookies {
+		switch ck.Name {
+		case defCfg.CookieName:
+			sessCookie = ck
+		case defCfg.CSRFCookieName:
+			csrfCookie = ck
+		}
+	}
+	require.NotNil(t, sessCookie)
+	require.NotNil(t, csrfCookie)
+
+	// 3. Authenticated GET /notes renders HTML page with strict CSP and embedded HTMX script.
+	notesRec := httptest.NewRecorder()
+	notesReq := httptest.NewRequest(http.MethodGet, "/notes", nil)
+	notesReq.AddCookie(sessCookie)
+	notesReq.AddCookie(csrfCookie)
+	ta.Router().ServeHTTP(notesRec, notesReq)
+	assert.Equal(t, http.StatusOK, notesRec.Code)
+	assert.Contains(t, notesRec.Body.String(), "/static/htmx.min.js")
+	assert.Contains(t, notesRec.Header().Get("Content-Security-Policy"), "script-src 'self'")
+
+	// 4. HTMX POST /notes with empty title returns 422 inline form validation error.
+	badForm := url.Values{"title": {""}, "body": {"missing title"}}
+	badRec := httptest.NewRecorder()
+	badReq := httptest.NewRequest(http.MethodPost, "/notes", strings.NewReader(badForm.Encode()))
+	badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badReq.Header.Set(htmx.HeaderHXRequest, "true")
+	badReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	badReq.AddCookie(sessCookie)
+	badReq.AddCookie(csrfCookie)
+	ta.Router().ServeHTTP(badRec, badReq)
+	assert.Equal(t, http.StatusUnprocessableEntity, badRec.Code)
+	assert.Contains(t, badRec.Body.String(), "title is required")
+
+	// 5. HTMX POST /notes with valid payload returns 201 fragment + toast trigger.
+	okForm := url.Values{"title": {"HTMX Note"}, "body": {"Live fragment"}, "status": {"active"}}
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodPost, "/notes", strings.NewReader(okForm.Encode()))
+	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	okReq.Header.Set(htmx.HeaderHXRequest, "true")
+	okReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	okReq.AddCookie(sessCookie)
+	okReq.AddCookie(csrfCookie)
+	ta.Router().ServeHTTP(okRec, okReq)
+	assert.Equal(t, http.StatusCreated, okRec.Code)
+	assert.Contains(t, okRec.Body.String(), "HTMX Note")
+	assert.Contains(t, okRec.Header().Get(htmx.HeaderHXTriggerResp), "Note created")
+
+	// 6. Static HTMX runtime is served locally.
+	jsRec := httptest.NewRecorder()
+	ta.Router().ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "/static/htmx.min.js", nil))
+	assert.Equal(t, http.StatusOK, jsRec.Code)
+}

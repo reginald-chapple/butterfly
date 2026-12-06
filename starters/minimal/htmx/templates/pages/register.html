@@ -1,0 +1,31 @@
+{{ define "content" }}
+<div class="bf-container-sm">
+  <div class="bf-card">
+    <h1>Create account</h1>
+
+    {{ if .Errors.Detail }}
+      <div class="bf-alert bf-alert-error" role="alert">{{ .Errors.Detail }}</div>
+    {{ end }}
+
+    <form method="post" action="/register">
+      <div class="bf-field">
+        <label for="register-email">Email</label>
+        <input id="register-email" name="email" type="email" required class="bf-input{{ if hasError .Errors "email" }} is-invalid{{ end }}" value="{{ .Data.Email }}" autocomplete="email">
+        {{ if hasError .Errors "email" }}
+          <span class="bf-field-error">{{ firstError .Errors "email" }}</span>
+        {{ end }}
+      </div>
+      <div class="bf-field">
+        <label for="register-password">Password</label>
+        <input id="register-password" name="password" type="password" required minlength="8" class="bf-input{{ if hasError .Errors "password" }} is-invalid{{ end }}" autocomplete="new-password">
+        {{ if hasError .Errors "password" }}
+          <span class="bf-field-error">{{ firstError .Errors "password" }}</span>
+        {{ end }}
+      </div>
+      <button type="submit" class="bf-btn">Create account</button>
+    </form>
+
+    <p class="bf-muted">Already have an account? <a href="/login">Sign in</a></p>
+  </div>
+</div>
+{{ end }}

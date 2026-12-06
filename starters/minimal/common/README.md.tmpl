@@ -1,0 +1,22 @@
+# [[ .Title ]]
+
+Generated with `butterfly startproject [[ .ProjectName ]] --starter minimal --template [[ .Template ]]`.
+
+## Quick Start
+
+```bash
+go run . migrate
+go run . seed
+go run . serve
+```
+
+Demo credentials (created by `seed`):
+* Email: `demo@example.com`
+* Password: `butterfly-demo-password`
+
+## Useful Commands
+
+* `go run . routes` — list all registered HTTP routes
+* `go run . openapi export -o openapi.json` — export OpenAPI 3.1 JSON for Flutter / Angular SDK generation
+* `go run . check --deploy` — run deployment security checks
+* `go test -race ./...` — run unit and integration tests

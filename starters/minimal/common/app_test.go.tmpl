@@ -1,0 +1,90 @@
+package main
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"[[ .ButterflyModule ]]/api/pagination"
+	"[[ .ButterflyModule ]]/auth"
+	"[[ .ButterflyModule ]]/auth/hash"
+	"[[ .ButterflyModule ]]/openapi"
+	"[[ .ButterflyModule ]]/testkit"
+)
+
+func newTestStarter(t *testing.T) (*testkit.TestApp, *NotesApp) {
+	t.Helper()
+	notesApp := NewNotesApp()
+	ta := testkit.NewTestApp(t,
+		testkit.WithApps(AppModules(notesApp, auth.WithArgon2Config(hash.TestArgon2Config()))...),
+	)
+	return ta, notesApp
+}
+
+func TestNotesAPICRUDBOLAAndOpenAPI(t *testing.T) {
+	t.Parallel()
+
+	ta, _ := newTestStarter(t)
+
+	// Health endpoint works unauthenticated.
+	ta.Client().Get(t, "/healthz").RequireStatus(t, http.StatusOK)
+
+	// Register Alice and Bob via headless auth API.
+	type authResp struct {
+		SessionToken string `json:"session_token"`
+	}
+	aliceAuth, resp := testkit.Post[authResp](t, ta.Client(), "/auth/register", map[string]any{
+		"email":    "alice@example.com",
+		"password": "super-secret-password",
+	})
+	resp.RequireStatus(t, http.StatusCreated)
+	require.NotEmpty(t, aliceAuth.SessionToken)
+
+	bobAuth, resp := testkit.Post[authResp](t, ta.Client(), "/auth/register", map[string]any{
+		"email":    "bob@example.com",
+		"password": "another-secret-password",
+	})
+	resp.RequireStatus(t, http.StatusCreated)
+
+	alice := ta.Client().WithBearerToken(aliceAuth.SessionToken)
+	bob := ta.Client().WithBearerToken(bobAuth.SessionToken)
+
+	// Create a note as Alice.
+	created, resp := testkit.Post[Note](t, alice, "/api/v1/notes", map[string]any{
+		"title":  "First Note",
+		"body":   "Built with Butterfly",
+		"status": "active",
+	})
+	resp.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, "First Note", created.Title)
+
+	// List notes as Alice.
+	page, resp := testkit.Get[pagination.OffsetPage[Note]](t, alice, "/api/v1/notes")
+	resp.RequireStatus(t, http.StatusOK)
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, created.ID, page.Items[0].ID)
+
+	// BOLA protection: Bob cannot read or delete Alice's note.
+	bob.Get(t, "/api/v1/notes/"+created.ID).RequireStatus(t, http.StatusForbidden)
+	bob.Delete(t, "/api/v1/notes/"+created.ID).RequireStatus(t, http.StatusForbidden)
+
+	// Alice updates and deletes her note.
+	updated, resp := testkit.Patch[Note](t, alice, "/api/v1/notes/"+created.ID, map[string]any{
+		"status": "archived",
+	})
+	resp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, "archived", updated.Status)
+
+	alice.Delete(t, "/api/v1/notes/"+created.ID).RequireStatus(t, http.StatusNoContent)
+
+	// OpenAPI 3.1 includes /api/v1/notes and never leaks HTML/static routes.
+	doc := openapi.Generate(ta.Router().Routes(), AppOpenAPIConfig())
+	assert.Contains(t, doc.Paths, "/api/v1/notes")
+	assert.Contains(t, doc.Paths, "/healthz")
+	assert.NotContains(t, doc.Paths, "/")
+	assert.NotContains(t, doc.Paths, "/login")
+	assert.NotContains(t, doc.Paths, "/notes")
+	assert.NotContains(t, doc.Paths, "/static/{path...}")
+}

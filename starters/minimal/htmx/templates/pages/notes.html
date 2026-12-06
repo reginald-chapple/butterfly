@@ -1,0 +1,16 @@
+{{ define "content" }}
+<div class="bf-container">
+  {{ template "note_form" (dict "CSRFToken" .CSRFToken "Errors" .Errors "Data" .Data.Form) }}
+
+  <section class="bf-stack">
+    <h2>Your Notes</h2>
+    <ul id="notes-list" class="bf-list">
+      {{ range .Data.Notes }}
+        {{ template "note_item" (dict "Data" .) }}
+      {{ else }}
+        <li class="bf-muted">No notes yet. Add your first note above!</li>
+      {{ end }}
+    </ul>
+  </section>
+</div>
+{{ end }}

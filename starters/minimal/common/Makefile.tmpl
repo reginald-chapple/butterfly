@@ -1,0 +1,19 @@
+.PHONY: migrate seed serve test check openapi
+
+migrate:
+	go run . migrate
+
+seed:
+	go run . seed
+
+serve:
+	go run . serve
+
+test:
+	go test -race ./...
+
+check:
+	go run . check
+
+openapi:
+	go run . openapi export -o openapi.json

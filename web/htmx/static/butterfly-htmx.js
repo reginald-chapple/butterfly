@@ -22,7 +22,7 @@
   }
 
   function getCSRFToken() {
-    var fromCookie = readCookie("butterfly_csrf");
+    var fromCookie = readCookie("bf_csrf") || readCookie("butterfly_csrf") || readCookie("XSRF-TOKEN");
     if (fromCookie) {
       return fromCookie;
     }

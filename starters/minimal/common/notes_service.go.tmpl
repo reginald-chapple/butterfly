@@ -1,0 +1,509 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"[[ .ButterflyModule ]]/admin"
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/api/pagination"
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/cli"
+	"[[ .ButterflyModule ]]/db"
+	"[[ .ButterflyModule ]]/db/migrate"
+	"[[ .ButterflyModule ]]/log"
+	"[[ .ButterflyModule ]]/tasks"
+)
+
+const notesTimeFormat = time.RFC3339Nano
+
+// Note represents a user-owned note in the minimal starter domain.
+type Note struct {
+	ID        string    `json:"id"`
+	OwnerID   string    `json:"owner_id"`
+	Title     string    `json:"title" validate:"required,min=1,max=160" admin:"label=Title"`
+	Body      string    `json:"body" admin:"widget=textarea,label=Content"`
+	Status    string    `json:"status" validate:"required,oneof=draft active archived"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// CreateNoteInput is the validated domain input for creating a note.
+type CreateNoteInput struct {
+	Title  string `json:"title" validate:"required,min=1,max=160"`
+	Body   string `json:"body" validate:"max=10000"`
+	Status string `json:"status,omitempty" validate:"oneof=draft active archived"`
+}
+
+// UpdateNoteInput is the validated domain input for updating a note.
+type UpdateNoteInput struct {
+	ID     string  `path:"id" validate:"required"`
+	Title  *string `json:"title,omitempty" validate:"min=1,max=160"`
+	Body   *string `json:"body,omitempty" validate:"max=10000"`
+	Status *string `json:"status,omitempty" validate:"oneof=draft active archived"`
+}
+
+// AdminCreateNoteInput is the strict payload for POST /admin/notes.
+type AdminCreateNoteInput struct {
+	OwnerID string `json:"owner_id" validate:"required"`
+	Title   string `json:"title" validate:"required,min=1,max=160"`
+	Body    string `json:"body" validate:"max=10000"`
+	Status  string `json:"status" validate:"required,oneof=draft active archived"`
+}
+
+// AdminUpdateNoteInput is the strict payload for PATCH/PUT /admin/notes/{id}.
+type AdminUpdateNoteInput struct {
+	Title  *string `json:"title,omitempty" validate:"min=1,max=160"`
+	Body   *string `json:"body,omitempty" validate:"max=10000"`
+	Status *string `json:"status,omitempty" validate:"oneof=draft active archived"`
+}
+
+// NoteNotifyPayload is processed asynchronously via Butterfly's transactional tasks.
+type NoteNotifyPayload struct {
+	NoteID  string `json:"note_id"`
+	OwnerID string `json:"owner_id"`
+	Title   string `json:"title"`
+}
+
+// NotesApp is a self-contained pluggable Butterfly app owning the notes domain,
+// migrations, background task, headless JSON API, admin registration, CLI seed
+// command, and optional HTMX web UI.
+type NotesApp struct {
+	db         *db.DB
+	tasksMgr   *tasks.Manager
+	flows      *flow.Service
+	sessions   *session.Manager
+	identities *identity.Store
+
+	sortSpec   *pagination.SortSpec
+	filterSpec *pagination.FilterSpec
+	notifyTask tasks.Definition[NoteNotifyPayload]
+}
+
+var (
+	_ app.App              = (*NotesApp)(nil)
+	_ app.Initializer      = (*NotesApp)(nil)
+	_ migrate.Registrar    = (*NotesApp)(nil)
+	_ api.RouteRegistrar   = (*NotesApp)(nil)
+	_ tasks.Registrar      = (*NotesApp)(nil)
+	_ admin.Registrar      = (*NotesApp)(nil)
+	_ cli.CommandRegistrar = (*NotesApp)(nil)
+)
+
+// NewNotesApp constructs the NotesApp module.
+func NewNotesApp() *NotesApp {
+	sortSpec, err := pagination.NewSortSpec(map[string]string{
+		"created_at": "created_at",
+		"updated_at": "updated_at",
+		"title":      "title",
+		"status":     "status",
+	}, "-created_at")
+	if err != nil {
+		panic(err)
+	}
+
+	filterSpec, err := pagination.NewFilterSpec(map[string]pagination.FilterField{
+		"status": {
+			Column:    "status",
+			Type:      pagination.TypeString,
+			Operators: []pagination.Operator{pagination.OpEq, pagination.OpIn},
+		},
+		"owner_id": {
+			Column:    "owner_id",
+			Type:      pagination.TypeString,
+			Operators: []pagination.Operator{pagination.OpEq},
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	n := &NotesApp{
+		sortSpec:   sortSpec,
+		filterSpec: filterSpec,
+	}
+	n.notifyTask = tasks.Definition[NoteNotifyPayload]{
+		Name:        "notes.notify",
+		Queue:       tasks.DefaultQueue,
+		MaxAttempts: 3,
+		Handler: func(ctx context.Context, p NoteNotifyPayload) error {
+			log.FromContext(ctx).Info("processed note notification",
+				slog.String("note_id", p.NoteID),
+				slog.String("owner_id", p.OwnerID),
+			)
+			return nil
+		},
+	}
+	return n
+}
+
+// Name returns the unique app registry name.
+func (n *NotesApp) Name() string { return "notes" }
+
+// Init resolves framework services from Butterfly's Engine container.
+func (n *NotesApp) Init(_ context.Context, e *app.Engine) error {
+	database, ok := app.Resolve[*db.DB](e)
+	if !ok {
+		return fmt.Errorf("notes app requires *db.DB")
+	}
+	n.db = database
+
+	if mgr, ok := app.Resolve[*tasks.Manager](e); ok {
+		n.tasksMgr = mgr
+	}
+	if fs, ok := app.Resolve[*flow.Service](e); ok {
+		n.flows = fs
+	}
+	if sm, ok := app.Resolve[*session.Manager](e); ok {
+		n.sessions = sm
+	}
+	if ids, ok := app.Resolve[*identity.Store](e); ok {
+		n.identities = ids
+	}
+	return nil
+}
+
+// RegisterMigrations contributes SQLite + PostgreSQL compatible migrations.
+func (n *NotesApp) RegisterMigrations(r *migrate.Registry) error {
+	return r.Register(migrate.Migration{
+		App:         "notes",
+		ID:          "0001_initial",
+		Description: "create notes table",
+		Dependencies: []migrate.Key{
+			{App: "auth", ID: "0002_identity"},
+		},
+		UpSQL: migrate.SQL{
+			Shared: `
+CREATE TABLE IF NOT EXISTS notes (
+	id         TEXT PRIMARY KEY,
+	owner_id   TEXT NOT NULL REFERENCES auth_identities(id) ON DELETE CASCADE,
+	title      TEXT NOT NULL,
+	body       TEXT NOT NULL DEFAULT '',
+	status     TEXT NOT NULL DEFAULT 'active',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notes_owner_created ON notes (owner_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_notes_status ON notes (status);
+`,
+		},
+		DownSQL: migrate.SQL{
+			Shared: `DROP TABLE IF EXISTS notes;`,
+		},
+	})
+}
+
+// RegisterTasks registers background jobs owned by NotesApp.
+func (n *NotesApp) RegisterTasks(m *tasks.Manager) error {
+	n.tasksMgr = m
+	return tasks.Register(m, n.notifyTask)
+}
+
+// RegisterAdmin exposes notes through Butterfly's headless /admin API.
+func (n *NotesApp) RegisterAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[Note, AdminCreateNoteInput, AdminUpdateNoteInput]{
+		Slug:           "notes",
+		Label:          "Note",
+		PluralLabel:    "Notes",
+		App:            "notes",
+		ListDisplay:    []string{"id", "owner_id", "title", "status", "created_at"},
+		SearchFields:   []string{"title", "body"},
+		SortFields:     []string{"created_at", "updated_at", "title", "status"},
+		DefaultSort:    "-created_at",
+		ReadOnlyFields: []string{"id", "created_at", "updated_at"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[Note], error) {
+			where, err := q.Where(n.filterSpec)
+			if err != nil {
+				return pagination.OffsetPage[Note]{}, err
+			}
+			if q.Search != "" {
+				like := "%" + escapeSQLiteLike(q.Search) + "%"
+				where = where.And(pagination.WhereClause{
+					SQL:  `(title LIKE ? ESCAPE '\' OR body LIKE ? ESCAPE '\')`,
+					Args: []any{like, like},
+				})
+			}
+			orderBy, err := q.OrderBy(n.sortSpec)
+			if err != nil {
+				return pagination.OffsetPage[Note]{}, err
+			}
+			return n.queryNotesPage(ctx, where, orderBy, q.Page, q.PageSize, q.Offset)
+		},
+		Get: func(ctx context.Context, id string) (Note, error) {
+			return n.getNoteByID(ctx, id)
+		},
+		Create: func(ctx context.Context, in AdminCreateNoteInput) (Note, error) {
+			return n.CreateNote(ctx, in.OwnerID, CreateNoteInput{
+				Title:  in.Title,
+				Body:   in.Body,
+				Status: in.Status,
+			})
+		},
+		Update: func(ctx context.Context, id string, in AdminUpdateNoteInput) (Note, error) {
+			return n.patchNote(ctx, id, in.Title, in.Body, in.Status)
+		},
+		Delete: func(ctx context.Context, id string) error {
+			return n.deleteNoteByID(ctx, id)
+		},
+	})
+}
+
+// CreateNote validates and persists a new note inside db.Atomic, enqueuing a
+// transactional background notification task on commit.
+func (n *NotesApp) CreateNote(ctx context.Context, ownerID string, in CreateNoteInput) (Note, error) {
+	title := strings.TrimSpace(in.Title)
+	fieldErrs := map[string][]string{}
+	if title == "" {
+		fieldErrs["title"] = append(fieldErrs["title"], "title is required")
+	} else if len(title) > 160 {
+		fieldErrs["title"] = append(fieldErrs["title"], "title must be at most 160 characters")
+	}
+	if len(in.Body) > 10000 {
+		fieldErrs["body"] = append(fieldErrs["body"], "body must be at most 10000 characters")
+	}
+	status := strings.TrimSpace(in.Status)
+	if status == "" {
+		status = "active"
+	}
+	switch status {
+	case "draft", "active", "archived":
+	default:
+		fieldErrs["status"] = append(fieldErrs["status"], "status must be draft, active, or archived")
+	}
+	if len(fieldErrs) > 0 {
+		return Note{}, api.UnprocessableEntity("please fix the highlighted fields", fieldErrs)
+	}
+
+	now := time.Now().UTC()
+	note := Note{
+		ID:        uuid.NewString(),
+		OwnerID:   ownerID,
+		Title:     title,
+		Body:      strings.TrimSpace(in.Body),
+		Status:    status,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	err := n.db.Atomic(ctx, func(txCtx context.Context) error {
+		if _, err := n.db.ExecContext(txCtx, `
+INSERT INTO notes (id, owner_id, title, body, status, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			note.ID, note.OwnerID, note.Title, note.Body, note.Status,
+			note.CreatedAt.Format(notesTimeFormat), note.UpdatedAt.Format(notesTimeFormat),
+		); err != nil {
+			return fmt.Errorf("inserting note: %w", err)
+		}
+		if n.tasksMgr != nil {
+			_, err := tasks.Enqueue(txCtx, n.tasksMgr, n.notifyTask, NoteNotifyPayload{
+				NoteID:  note.ID,
+				OwnerID: note.OwnerID,
+				Title:   note.Title,
+			})
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return Note{}, err
+	}
+	return note, nil
+}
+
+// ListNotesForOwner returns a paginated list of notes owned by ownerID.
+func (n *NotesApp) ListNotesForOwner(ctx context.Context, ownerID, status, sortParam string, page, pageSize int) (pagination.OffsetPage[Note], error) {
+	p := pagination.OffsetParams{Page: page, PageSize: pageSize}
+	pageNum, size, offset, err := p.Resolve(pagination.DefaultPageSize, pagination.DefaultMaxPageSize)
+	if err != nil {
+		return pagination.OffsetPage[Note]{}, err
+	}
+
+	where := pagination.WhereClause{
+		SQL:  "owner_id = ?",
+		Args: []any{ownerID},
+	}
+	if s := strings.TrimSpace(status); s != "" {
+		where = where.And(pagination.WhereClause{
+			SQL:  "status = ?",
+			Args: []any{s},
+		})
+	}
+	orderBy, err := n.sortSpec.OrderBy(sortParam)
+	if err != nil {
+		return pagination.OffsetPage[Note]{}, err
+	}
+	return n.queryNotesPage(ctx, where, orderBy, pageNum, size, offset)
+}
+
+// GetNoteForActor loads a note by ID enforcing owner or staff authorization.
+func (n *NotesApp) GetNoteForActor(ctx context.Context, actor *identity.Identity, id string) (Note, error) {
+	note, err := n.getNoteByID(ctx, id)
+	if err != nil {
+		return Note{}, mapNoteError(err)
+	}
+	if !canAccessNote(actor, note) {
+		return Note{}, api.Forbidden("you do not have permission to access this note")
+	}
+	return note, nil
+}
+
+// UpdateNoteForActor updates a note enforcing owner or staff authorization.
+func (n *NotesApp) UpdateNoteForActor(ctx context.Context, actor *identity.Identity, in UpdateNoteInput) (Note, error) {
+	existing, err := n.GetNoteForActor(ctx, actor, in.ID)
+	if err != nil {
+		return Note{}, err
+	}
+	if in.Title != nil && strings.TrimSpace(*in.Title) == "" {
+		return Note{}, api.UnprocessableEntity("please fix the highlighted fields", map[string][]string{
+			"title": {"title cannot be blank"},
+		})
+	}
+	return n.patchNote(ctx, existing.ID, in.Title, in.Body, in.Status)
+}
+
+// DeleteNoteForActor deletes a note enforcing owner or staff authorization.
+func (n *NotesApp) DeleteNoteForActor(ctx context.Context, actor *identity.Identity, id string) error {
+	existing, err := n.GetNoteForActor(ctx, actor, id)
+	if err != nil {
+		return err
+	}
+	return mapNoteError(n.deleteNoteByID(ctx, existing.ID))
+}
+
+func canAccessNote(actor *identity.Identity, note Note) bool {
+	if actor == nil {
+		return false
+	}
+	return actor.IsSuperuser || actor.IsStaff || note.OwnerID == actor.ID
+}
+
+func (n *NotesApp) getNoteByID(ctx context.Context, id string) (Note, error) {
+	var (
+		note       Note
+		createdRaw string
+		updatedRaw string
+	)
+	err := n.db.QueryRowContext(ctx, `
+SELECT id, owner_id, title, body, status, created_at, updated_at
+FROM notes WHERE id = ?`, id).Scan(
+		&note.ID, &note.OwnerID, &note.Title, &note.Body, &note.Status, &createdRaw, &updatedRaw,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Note{}, admin.ErrNotFound
+		}
+		return Note{}, err
+	}
+	note.CreatedAt, _ = time.Parse(notesTimeFormat, createdRaw)
+	note.UpdatedAt, _ = time.Parse(notesTimeFormat, updatedRaw)
+	return note, nil
+}
+
+func (n *NotesApp) patchNote(ctx context.Context, id string, title, body, status *string) (Note, error) {
+	existing, err := n.getNoteByID(ctx, id)
+	if err != nil {
+		return Note{}, mapNoteError(err)
+	}
+	if title != nil {
+		existing.Title = strings.TrimSpace(*title)
+	}
+	if body != nil {
+		existing.Body = strings.TrimSpace(*body)
+	}
+	if status != nil {
+		existing.Status = strings.TrimSpace(*status)
+	}
+	existing.UpdatedAt = time.Now().UTC()
+
+	if _, err := n.db.ExecContext(ctx, `
+UPDATE notes SET title = ?, body = ?, status = ?, updated_at = ? WHERE id = ?`,
+		existing.Title, existing.Body, existing.Status, existing.UpdatedAt.Format(notesTimeFormat), existing.ID,
+	); err != nil {
+		return Note{}, fmt.Errorf("updating note: %w", err)
+	}
+	return existing, nil
+}
+
+func (n *NotesApp) deleteNoteByID(ctx context.Context, id string) error {
+	res, err := n.db.ExecContext(ctx, `DELETE FROM notes WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return admin.ErrNotFound
+	}
+	return nil
+}
+
+func (n *NotesApp) queryNotesPage(ctx context.Context, where pagination.WhereClause, orderBy string, page, pageSize, offset int) (pagination.OffsetPage[Note], error) {
+	var total int
+	countSQL := "SELECT COUNT(*) FROM notes " + where.Clause()
+	if err := n.db.QueryRowContext(ctx, countSQL, where.Args...).Scan(&total); err != nil {
+		return pagination.OffsetPage[Note]{}, fmt.Errorf("counting notes: %w", err)
+	}
+	if total == 0 {
+		return pagination.NewOffsetPage([]Note{}, 0, page, pageSize), nil
+	}
+	if orderBy == "" {
+		orderBy = "ORDER BY created_at DESC"
+	}
+	listSQL := fmt.Sprintf(`
+SELECT id, owner_id, title, body, status, created_at, updated_at
+FROM notes %s %s LIMIT ? OFFSET ?`, where.Clause(), orderBy)
+
+	args := make([]any, 0, len(where.Args)+2)
+	args = append(args, where.Args...)
+	args = append(args, pageSize, offset)
+
+	rows, err := n.db.QueryContext(ctx, listSQL, args...)
+	if err != nil {
+		return pagination.OffsetPage[Note]{}, fmt.Errorf("querying notes: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	items := make([]Note, 0, pageSize)
+	for rows.Next() {
+		var (
+			note       Note
+			createdRaw string
+			updatedRaw string
+		)
+		if err := rows.Scan(
+			&note.ID, &note.OwnerID, &note.Title, &note.Body, &note.Status, &createdRaw, &updatedRaw,
+		); err != nil {
+			return pagination.OffsetPage[Note]{}, err
+		}
+		note.CreatedAt, _ = time.Parse(notesTimeFormat, createdRaw)
+		note.UpdatedAt, _ = time.Parse(notesTimeFormat, updatedRaw)
+		items = append(items, note)
+	}
+	if err := rows.Err(); err != nil {
+		return pagination.OffsetPage[Note]{}, err
+	}
+	return pagination.NewOffsetPage(items, total, page, pageSize), nil
+}
+
+func mapNoteError(err error) error {
+	if errors.Is(err, admin.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+		return api.NotFound("note was not found")
+	}
+	return err
+}
+
+func escapeSQLiteLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}

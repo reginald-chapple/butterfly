@@ -1,0 +1,101 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/spf13/cobra"
+
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/cli"
+)
+
+const (
+	seedDemoEmail    = "demo@example.com"
+	seedDemoPassword = "butterfly-demo-password"
+)
+
+// RegisterCommands adds the `seed` CLI subcommand so new developers can
+// populate sample data immediately after `migrate`.
+func (n *NotesApp) RegisterCommands(root *cobra.Command, rt *cli.Runtime) error {
+	seedCmd := &cobra.Command{
+		Use:   "seed",
+		Short: "Seed sample demo user and starter notes (idempotent)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			e, cleanup, err := rt.StartAndDefer(cmd.Context(), cli.BuildOptions{
+				Listen:        false,
+				SkipChecks:    true,
+				EnableDB:      true,
+				LogWriter:     cmd.ErrOrStderr(),
+				FlagOverrides: map[string]any{"tasks.run_workers": false},
+			})
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+
+			flows, ok := app.Resolve[*flow.Service](e)
+			if !ok {
+				return fmt.Errorf("auth flow service not available")
+			}
+			ids, ok := app.Resolve[*identity.Store](e)
+			if !ok {
+				return fmt.Errorf("identity store not available")
+			}
+
+			ctx := cmd.Context()
+			var user *identity.Identity
+			res, err := flows.Register(ctx, seedDemoEmail, seedDemoPassword, map[string]any{"name": "Demo User"}, false, session.IssueOptions{})
+			if err != nil {
+				if !errors.Is(err, identity.ErrDuplicateIdentifier) {
+					return fmt.Errorf("seeding demo user: %w", err)
+				}
+				user, err = ids.GetByIdentifier(ctx, identity.CredentialTypePassword, seedDemoEmail)
+				if err != nil {
+					return fmt.Errorf("loading existing demo user: %w", err)
+				}
+			} else {
+				user = res.Identity
+			}
+
+			existing, err := n.ListNotesForOwner(ctx, user.ID, "", "", 1, 10)
+			if err != nil {
+				return err
+			}
+			if existing.Total == 0 {
+				samples := []CreateNoteInput{
+					{
+						Title:  "Welcome to [[ .Title ]]",
+						Body:   "This project was scaffolded with Butterfly. Explore /openapi.json for the typed JSON API contract.",
+						Status: "active",
+					},
+					{
+						Title:  "Switch to PostgreSQL anytime",
+						Body:   "SQLite WAL is enabled by default for zero-config local runs. Set BUTTERFLY_DATABASE_DRIVER=postgres and BUTTERFLY_DATABASE_DSN for Postgres.",
+						Status: "active",
+					},
+					{
+						Title:  "Add your next domain module",
+						Body:   "Run `butterfly startapp <name>` to scaffold another pluggable app.App module.",
+						Status: "draft",
+					},
+				}
+				for _, s := range samples {
+					if _, err := n.CreateNote(ctx, user.ID, s); err != nil {
+						return fmt.Errorf("seeding sample note: %w", err)
+					}
+				}
+			}
+
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Seed complete.\nDemo login: %s / %s\n", seedDemoEmail, seedDemoPassword)
+			return err
+		},
+	}
+
+	root.AddCommand(seedCmd)
+	return nil
+}
