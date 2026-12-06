@@ -9,7 +9,7 @@ What will make this framework stand is app starters, if we set up a collection o
 
 These apps can start with HTMX server-side rendered templates for the starter templates. They are created using the commands CLI:
 
-`butterfly new --starter <starter-name> --template htmx`
+`butterfly startproject --starter <starter-name> --template htmx`
 
 Turning Butterfly’s `app.App` plugin system into a suite of vertical e-commerce starters is a natural fit—especially since the framework already ships with SQLite/Postgres parity, built-in Ory-inspired auth, transactional background tasks (`tasks/`), storage, and an OpenAPI-backed router (`api/`). Adding an HTMX + `html/template` (or `templ`) web layer alongside the headless JSON API lets each starter ship as a zero-build, single-binary storefront while preserving the OpenAPI contract for future Flutter/Angular clients.
 

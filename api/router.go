@@ -48,6 +48,7 @@ type RouteMeta struct {
 	StatusCode         int
 	Deprecated         bool
 	AllowUnknownFields bool
+	ExcludeOpenAPI     bool
 	RequestType        reflect.Type
 	ResponseType       reflect.Type
 
@@ -58,10 +59,11 @@ type RouteMeta struct {
 // reverse URL lookup by route name, route metadata tracking, and RFC 9457
 // 404/405 JSON responses.
 type Router struct {
-	root       *routerState
-	isRoot     bool
-	prefix     string
-	middleware []Middleware
+	root           *routerState
+	isRoot         bool
+	prefix         string
+	middleware     []Middleware
+	excludeOpenAPI bool
 }
 
 type routerState struct {
@@ -105,17 +107,31 @@ func (r *Router) Group(prefix string, mws ...Middleware) *Router {
 	combinedMW = append(combinedMW, mws...)
 
 	return &Router{
-		root:       r.root,
-		prefix:     combinedPrefix,
-		middleware: combinedMW,
+		root:           r.root,
+		prefix:         combinedPrefix,
+		middleware:     combinedMW,
+		excludeOpenAPI: r.excludeOpenAPI,
+	}
+}
+
+// ExcludeOpenAPI returns a child Router sharing the underlying ServeMux whose
+// routes (and any descendant groups) are excluded from OpenAPI 3.1 generation.
+// Use this for server-rendered HTML, HTMX fragments, and static asset groups.
+func (r *Router) ExcludeOpenAPI() *Router {
+	return &Router{
+		root:           r.root,
+		prefix:         r.prefix,
+		middleware:     slices.Clone(r.middleware),
+		excludeOpenAPI: true,
 	}
 }
 
 // HandleRaw registers a standard http.Handler for method and pattern along with metadata.
 func (r *Router) HandleRaw(method, pattern string, h http.Handler, opts ...RouteOption) error {
 	meta := RouteMeta{
-		Method:  strings.ToUpper(strings.TrimSpace(method)),
-		Pattern: joinPath(r.prefix, pattern),
+		Method:         strings.ToUpper(strings.TrimSpace(method)),
+		Pattern:        joinPath(r.prefix, pattern),
+		ExcludeOpenAPI: r.excludeOpenAPI,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -134,6 +150,9 @@ func (r *Router) HandleFunc(method, pattern string, fn http.HandlerFunc, opts ..
 func Register[Req any, Resp any](r *Router, method, pattern string, fn HandlerFunc[Req, Resp], opts ...RouteOption) error {
 	fullPattern := joinPath(r.prefix, pattern)
 	meta := buildRouteMeta[Req, Resp](strings.ToUpper(strings.TrimSpace(method)), fullPattern, opts...)
+	if r.excludeOpenAPI {
+		meta.ExcludeOpenAPI = true
+	}
 	h := wrapTypedHandler(fn, meta)
 	return r.register(meta, h)
 }

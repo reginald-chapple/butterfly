@@ -207,3 +207,45 @@ func TestGenerate_RawMessageSecuritySchemesAndImplicitPathParams(t *testing.T) {
 	assert.Equal(t, "path", op.Parameters[0].In)
 	assert.True(t, op.Parameters[0].Required)
 }
+
+func TestGenerate_ExcludesMarkedRoutesAndGroups(t *testing.T) {
+	t.Parallel()
+
+	r := api.NewRouter()
+	v1 := r.Group("/api/v1")
+	require.NoError(t, api.Get(v1, "/health", func(context.Context, api.Empty) (map[string]string, error) {
+		return map[string]string{"status": "ok"}, nil
+	}, api.WithName("api.health")))
+
+	// Per-route exclusion option.
+	require.NoError(t, r.HandleFunc(http.MethodGet, "/static/app.css", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}, api.WithName("static.css"), api.WithExcludeOpenAPI()))
+
+	// Group-level exclusion inherited by descendant sub-groups and both raw & typed routes.
+	web := r.Group("/web").ExcludeOpenAPI()
+	require.NoError(t, web.HandleFunc(http.MethodGet, "/", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}, api.WithName("web.home")))
+
+	webNotes := web.Group("/notes")
+	require.NoError(t, api.Get(webNotes, "/list", func(context.Context, api.Empty) (map[string]string, error) {
+		return map[string]string{"html": "ok"}, nil
+	}, api.WithName("web.notes.list")))
+
+	// Excluded routes still exist in Router.Routes() and serve HTTP traffic.
+	assert.Len(t, r.Routes(), 4)
+	for _, path := range []string{"/static/app.css", "/web", "/web/notes/list"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		r.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code, "path %s should still serve", path)
+	}
+
+	// OpenAPI document contains only the non-excluded API route.
+	doc := openapi.Generate(r.Routes(), openapi.Config{Title: "Mixed App", Version: "1.0.0"})
+	assert.Contains(t, doc.Paths, "/api/v1/health")
+	assert.NotContains(t, doc.Paths, "/static/app.css")
+	assert.NotContains(t, doc.Paths, "/web")
+	assert.NotContains(t, doc.Paths, "/web/notes/list")
+}

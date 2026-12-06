@@ -85,6 +85,14 @@ func WithAllowUnknownFields() RouteOption {
 	}
 }
 
+// WithExcludeOpenAPI excludes this route from generated OpenAPI 3.1 documents
+// while keeping it active for serving and CLI route inspection.
+func WithExcludeOpenAPI() RouteOption {
+	return func(m *RouteMeta) {
+		m.ExcludeOpenAPI = true
+	}
+}
+
 // WithRouteMiddleware attaches middleware scoped exclusively to this route.
 func WithRouteMiddleware(mws ...Middleware) RouteOption {
 	return func(m *RouteMeta) {

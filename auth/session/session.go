@@ -120,6 +120,7 @@ type RequestMeta struct {
 	AuthMode    ClientMode
 	UsedCookie  bool
 	RawToken    string
+	CSRFToken   string
 	ForceAuthed bool
 }
 
@@ -182,4 +183,17 @@ func RequestMetaFromContext(ctx context.Context) (*RequestMeta, bool) {
 	}
 	meta, ok := ctx.Value(requestMetaContextKey{}).(*RequestMeta)
 	return meta, ok && meta != nil
+}
+
+// CSRFTokenFromContext returns the verified plaintext CSRF token associated
+// with the current authenticated browser session, or an empty string when
+// unavailable (e.g. unauthenticated or non-browser API requests).
+func CSRFTokenFromContext(ctx context.Context) string {
+	if sess, ok := SessionFromContext(ctx); ok && sess.CSRFToken != "" {
+		return sess.CSRFToken
+	}
+	if meta, ok := RequestMetaFromContext(ctx); ok && meta.CSRFToken != "" {
+		return meta.CSRFToken
+	}
+	return ""
 }

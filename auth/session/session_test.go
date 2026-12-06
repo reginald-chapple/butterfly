@@ -15,9 +15,14 @@
 package session_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -205,4 +210,113 @@ func TestForceAuthenticateAndExpiry(t *testing.T) {
 	require.NoError(t, idStore.UpdateState(ctx, user.ID, identity.StateInactive))
 	_, err = mgr.Validate(ctx, activeSess.Token)
 	assert.ErrorIs(t, err, session.ErrIdentityInactive)
+}
+
+func TestBrowserCSRFFormFieldAndContext(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	ta, _, mgr, user := setupSessionTestApp(t)
+
+	// Raw HTML-like endpoints reading CSRFTokenFromContext and form fields.
+	require.NoError(t, ta.Router().HandleFunc(http.MethodGet, "/web/csrf-check", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte(session.CSRFTokenFromContext(r.Context())))
+	}, api.WithExcludeOpenAPI()))
+
+	require.NoError(t, ta.Router().HandleFunc(http.MethodPost, "/web/form-submit", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte(r.PostFormValue("title")))
+	}, api.WithExcludeOpenAPI(), api.WithRouteMiddleware(session.RequireAuth())))
+
+	browserSess, err := mgr.Issue(ctx, user.ID, "password", session.IssueOptions{UserAgent: "Browser/1"})
+	require.NoError(t, err)
+
+	sessCookie := &http.Cookie{Name: mgr.Config().CookieName, Value: browserSess.Token}
+	csrfCookie := &http.Cookie{Name: mgr.Config().CSRFCookieName, Value: browserSess.CSRFToken}
+
+	// 1. Unauthenticated and API-bearer requests expose empty CSRF token in context.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/web/csrf-check", nil)
+	ta.Router().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Body.String())
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/web/csrf-check", nil)
+	req.Header.Set("Authorization", "Bearer "+browserSess.Token)
+	ta.Router().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Body.String())
+
+	// 2. Browser GET with matching session + CSRF cookies populates verified CSRFTokenFromContext.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/web/csrf-check", nil)
+	req.AddCookie(sessCookie)
+	req.AddCookie(csrfCookie)
+	ta.Router().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, browserSess.CSRFToken, rec.Body.String())
+
+	// 3. Tampered CSRF cookie is NOT echoed into CSRFTokenFromContext.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/web/csrf-check", nil)
+	req.AddCookie(sessCookie)
+	req.AddCookie(&http.Cookie{Name: mgr.Config().CSRFCookieName, Value: "forged-value"})
+	ta.Router().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Body.String())
+
+	// 4. application/x-www-form-urlencoded POST with valid _csrf succeeds and preserves form values.
+	form := url.Values{
+		session.FormFieldCSRF: {browserSess.CSRFToken},
+		"title":               {"Hello HTMX"},
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/web/form-submit", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(sessCookie)
+	ta.Router().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "Hello HTMX", rec.Body.String())
+
+	// 5. multipart/form-data POST with valid _csrf succeeds and preserves form values.
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	require.NoError(t, mw.WriteField(session.FormFieldCSRF, browserSess.CSRFToken))
+	require.NoError(t, mw.WriteField("title", "Multipart OK"))
+	require.NoError(t, mw.Close())
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/web/form-submit", &mpBuf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.AddCookie(sessCookie)
+	ta.Router().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "Multipart OK", rec.Body.String())
+
+	// 6. Wrong _csrf form field -> 403 Forbidden.
+	badForm := url.Values{session.FormFieldCSRF: {"wrong-token"}, "title": {"Nope"}}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/web/form-submit", strings.NewReader(badForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(sessCookie)
+	ta.Router().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// 7. _csrf passed ONLY in URL query string MUST be rejected (never accept CSRF in query params).
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/web/form-submit?_csrf="+url.QueryEscape(browserSess.CSRFToken), strings.NewReader("title=QueryAttack"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(sessCookie)
+	ta.Router().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// 8. JSON POST without CSRF header is still rejected even if JSON contains "_csrf".
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/protected/mutate", strings.NewReader(`{"_csrf":"`+browserSess.CSRFToken+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(sessCookie)
+	ta.Router().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
 }

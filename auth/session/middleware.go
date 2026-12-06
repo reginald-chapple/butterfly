@@ -22,6 +22,7 @@ package session
 
 import (
 	"context"
+	"mime"
 	"net"
 	"net/http"
 	"strings"
@@ -30,13 +31,16 @@ import (
 	"butterfly/api"
 )
 
-// Header names recognized by Butterfly's dual-client authentication middleware.
+// Header and form field names recognized by Butterfly's dual-client authentication middleware.
 const (
 	HeaderAuthorization = "Authorization"
 	HeaderSessionToken  = "X-Session-Token"
 	HeaderCSRFToken     = "X-CSRF-Token"
 	HeaderXSRFToken     = "X-XSRF-Token"
+	FormFieldCSRF       = "_csrf"
 )
+
+const maxMultipartCSRFMemory = 10 << 20 // 10 MiB
 
 // SetBrowserCookies writes the HttpOnly session cookie and the JS-readable
 // CSRF cookie (compatible with Angular's HttpClientXsrfModule) to w.
@@ -183,12 +187,24 @@ func (m *Manager) Authenticator(opts ...AuthenticatorOption) api.Middleware {
 				meta.UsedCookie = true
 				meta.RawToken = rawCookie
 				sess, err = m.Validate(ctx, rawCookie)
-				if err == nil && isUnsafeMethod(r.Method) {
-					csrfHeader := extractCSRFHeader(r)
-					if !m.VerifyCSRF(sess, csrfHeader) {
-						api.WriteProblem(w, r, api.Forbidden("missing or invalid CSRF token").
-							WithType("https://butterfly.dev/problems/csrf-invalid"))
-						return
+				if err == nil {
+					if csrfCk, ckErr := r.Cookie(m.cfg.CSRFCookieName); ckErr == nil {
+						if candidate := strings.TrimSpace(csrfCk.Value); candidate != "" && m.VerifyCSRF(sess, candidate) {
+							sess.CSRFToken = candidate
+							meta.CSRFToken = candidate
+						}
+					}
+					if isUnsafeMethod(r.Method) {
+						csrfToken := extractCSRFToken(r)
+						if !m.VerifyCSRF(sess, csrfToken) {
+							api.WriteProblem(w, r, api.Forbidden("missing or invalid CSRF token").
+								WithType("https://butterfly.dev/problems/csrf-invalid"))
+							return
+						}
+						if sess.CSRFToken == "" {
+							sess.CSRFToken = csrfToken
+							meta.CSRFToken = csrfToken
+						}
 					}
 				}
 			}
@@ -251,11 +267,42 @@ func extractBearerToken(r *http.Request) (string, bool) {
 	return token, true
 }
 
-func extractCSRFHeader(r *http.Request) string {
+func extractCSRFToken(r *http.Request) string {
 	if v := strings.TrimSpace(r.Header.Get(HeaderCSRFToken)); v != "" {
 		return v
 	}
-	return strings.TrimSpace(r.Header.Get(HeaderXSRFToken))
+	if v := strings.TrimSpace(r.Header.Get(HeaderXSRFToken)); v != "" {
+		return v
+	}
+	return extractCSRFFormField(r)
+}
+
+// extractCSRFFormField reads the _csrf field strictly from the POST/form body
+// (never URL query parameters) when the request carries a standard HTML form
+// Content-Type, supporting progressive-enhancement HTML forms alongside HTMX.
+func extractCSRFFormField(r *http.Request) string {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return ""
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return ""
+	}
+	switch mediaType {
+	case "application/x-www-form-urlencoded":
+		if err := r.ParseForm(); err != nil {
+			return ""
+		}
+		return strings.TrimSpace(r.PostForm.Get(FormFieldCSRF))
+	case "multipart/form-data":
+		if err := r.ParseMultipartForm(maxMultipartCSRFMemory); err != nil {
+			return ""
+		}
+		return strings.TrimSpace(r.PostForm.Get(FormFieldCSRF))
+	default:
+		return ""
+	}
 }
 
 func isUnsafeMethod(method string) bool {

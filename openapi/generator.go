@@ -80,7 +80,10 @@ func Generate(routes []api.RouteMeta, cfg Config) *Document {
 	}
 
 	for _, rt := range routes {
-		// Skip the OpenAPI spec route itself.
+		// Skip routes explicitly excluded from OpenAPI (e.g. HTML/HTMX/static) and the spec route itself.
+		if rt.ExcludeOpenAPI {
+			continue
+		}
 		if cfg.SpecPath != "" && rt.Pattern == cfg.SpecPath {
 			continue
 		}
