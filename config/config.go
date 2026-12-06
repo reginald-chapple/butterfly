@@ -65,20 +65,24 @@ const (
 
 	CacheBackendMemory = "memory"
 	CacheBackendRedis  = "redis"
+
+	RateLimitBackendMemory = "memory"
+	RateLimitBackendRedis  = "redis"
 )
 
 // Config is the root typed configuration for a Butterfly application.
 type Config struct {
-	Env      string         `mapstructure:"env"`
-	Debug    bool           `mapstructure:"debug"`
-	Server   ServerConfig   `mapstructure:"server"`
-	Database DatabaseConfig `mapstructure:"database"`
-	Log      LogConfig      `mapstructure:"log"`
-	Security SecurityConfig `mapstructure:"security"`
-	Tasks    TasksConfig    `mapstructure:"tasks"`
-	Mail     MailConfig     `mapstructure:"mail"`
-	Storage  StorageConfig  `mapstructure:"storage"`
-	Cache    CacheConfig    `mapstructure:"cache"`
+	Env       string          `mapstructure:"env"`
+	Debug     bool            `mapstructure:"debug"`
+	Server    ServerConfig    `mapstructure:"server"`
+	Database  DatabaseConfig  `mapstructure:"database"`
+	Log       LogConfig       `mapstructure:"log"`
+	Security  SecurityConfig  `mapstructure:"security"`
+	Tasks     TasksConfig     `mapstructure:"tasks"`
+	Mail      MailConfig      `mapstructure:"mail"`
+	Storage   StorageConfig   `mapstructure:"storage"`
+	Cache     CacheConfig     `mapstructure:"cache"`
+	RateLimit RateLimitConfig `mapstructure:"rate_limit"`
 }
 
 // ServerConfig controls the HTTP server listener and timeouts.
@@ -166,6 +170,17 @@ type CacheConfig struct {
 	RedisURL   string        `mapstructure:"redis_url"`
 }
 
+// RateLimitConfig configures Butterfly's token-bucket API and auth rate limiting.
+type RateLimitConfig struct {
+	Enabled        bool     `mapstructure:"enabled"`
+	Backend        string   `mapstructure:"backend"`
+	RedisURL       string   `mapstructure:"redis_url"`
+	KeyPrefix      string   `mapstructure:"key_prefix"`
+	AuthPerMinute  float64  `mapstructure:"auth_per_minute"`
+	AuthBurst      int      `mapstructure:"auth_burst"`
+	TrustedProxies []string `mapstructure:"trusted_proxies"`
+}
+
 // Default returns a Config populated with safe development defaults
 // (SQLite-first, localhost HTTP listener, text logging).
 func Default() Config {
@@ -225,6 +240,14 @@ func Default() Config {
 			MaxEntries: 10000,
 			DefaultTTL: 5 * time.Minute,
 		},
+		RateLimit: RateLimitConfig{
+			Enabled:        true,
+			Backend:        RateLimitBackendMemory,
+			KeyPrefix:      "rl:",
+			AuthPerMinute:  10,
+			AuthBurst:      10,
+			TrustedProxies: []string{},
+		},
 	}
 }
 
@@ -283,6 +306,9 @@ func (c Config) Redacted() Config {
 	}
 	if out.Cache.RedisURL != "" {
 		out.Cache.RedisURL = redactDSN(out.Cache.RedisURL)
+	}
+	if out.RateLimit.RedisURL != "" {
+		out.RateLimit.RedisURL = redactDSN(out.RateLimit.RedisURL)
 	}
 	return out
 }
@@ -399,6 +425,19 @@ func (c *Config) Validate() error {
 	}
 	if c.Cache.MaxEntries < 0 {
 		errs = append(errs, errors.New("cache.max_entries must be >= 0"))
+	}
+
+	if c.RateLimit.Backend != "" {
+		c.RateLimit.Backend = strings.ToLower(strings.TrimSpace(c.RateLimit.Backend))
+		if c.RateLimit.Backend != RateLimitBackendMemory && c.RateLimit.Backend != RateLimitBackendRedis {
+			errs = append(errs, fmt.Errorf("rate_limit.backend %q must be memory or redis", c.RateLimit.Backend))
+		}
+	}
+	if c.RateLimit.AuthPerMinute < 0 {
+		errs = append(errs, errors.New("rate_limit.auth_per_minute must be >= 0"))
+	}
+	if c.RateLimit.AuthBurst < 0 {
+		errs = append(errs, errors.New("rate_limit.auth_burst must be >= 0"))
 	}
 
 	if len(errs) > 0 {

@@ -63,6 +63,7 @@ const (
 	TagCache    = "cache"
 	TagDatabase = "database"
 	TagMail     = "mail"
+	TagRealtime = "realtime"
 	TagRoutes   = "routes"
 	TagSecurity = "security"
 	TagStorage  = "storage"

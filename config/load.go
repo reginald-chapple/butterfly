@@ -221,6 +221,14 @@ func setDefaults(v *viper.Viper, d Config) {
 	v.SetDefault("cache.default_ttl", d.Cache.DefaultTTL)
 	v.SetDefault("cache.key_prefix", d.Cache.KeyPrefix)
 	v.SetDefault("cache.redis_url", d.Cache.RedisURL)
+
+	v.SetDefault("rate_limit.enabled", d.RateLimit.Enabled)
+	v.SetDefault("rate_limit.backend", d.RateLimit.Backend)
+	v.SetDefault("rate_limit.redis_url", d.RateLimit.RedisURL)
+	v.SetDefault("rate_limit.key_prefix", d.RateLimit.KeyPrefix)
+	v.SetDefault("rate_limit.auth_per_minute", d.RateLimit.AuthPerMinute)
+	v.SetDefault("rate_limit.auth_burst", d.RateLimit.AuthBurst)
+	v.SetDefault("rate_limit.trusted_proxies", d.RateLimit.TrustedProxies)
 }
 
 func applyDatabaseURLFallback(v *viper.Viper, envPrefix string, overrides map[string]any) {

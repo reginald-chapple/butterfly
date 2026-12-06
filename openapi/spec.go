@@ -114,4 +114,5 @@ type Schema struct {
 	MaxItems             *int               `json:"maxItems,omitempty"`
 	Minimum              *float64           `json:"minimum,omitempty"`
 	Maximum              *float64           `json:"maximum,omitempty"`
+	ReadOnly             bool               `json:"readOnly,omitempty"`
 }

@@ -29,11 +29,12 @@ import (
 
 // Config controls OpenAPI 3.1 document generation and serving.
 type Config struct {
-	Title       string
-	Version     string
-	Description string
-	Servers     []Server
-	SpecPath    string
+	Title           string
+	Version         string
+	Description     string
+	Servers         []Server
+	SpecPath        string
+	SecuritySchemes map[string]*SecurityScheme
 }
 
 // DefaultConfig returns sensible OpenAPI metadata defaults.
@@ -73,7 +74,8 @@ func Generate(routes []api.RouteMeta, cfg Config) *Document {
 		Servers: slices.Clone(cfg.Servers),
 		Paths:   make(map[string]map[string]*Operation),
 		Components: &Components{
-			Schemas: g.schemas,
+			Schemas:         g.schemas,
+			SecuritySchemes: cloneSecuritySchemes(cfg.SecuritySchemes),
 		},
 	}
 
@@ -114,6 +116,7 @@ func Generate(routes []api.RouteMeta, cfg Config) *Document {
 				}
 			}
 		}
+		op.Parameters = ensurePathParameters(oaPath, op.Parameters)
 
 		status := rt.StatusCode
 		if status == 0 {
@@ -289,6 +292,9 @@ func (g *generator) schemaForType(t reflect.Type) *Schema {
 
 	if t == reflect.TypeFor[time.Time]() {
 		return withNullable(&Schema{Type: "string", Format: "date-time"}, nullable)
+	}
+	if t == reflect.TypeFor[json.RawMessage]() {
+		return withNullable(&Schema{Type: "object", AdditionalProperties: true}, nullable)
 	}
 
 	switch t.Kind() {
@@ -470,9 +476,52 @@ func methodHasBody(method string) bool {
 }
 
 var wildcardSuffixRe = regexp.MustCompile(`\{([a-zA-Z0-9_]+)\.\.\.\}`)
+var pathParamNameRe = regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
 
 func normalizeOpenAPIPath(pattern string) string {
 	return wildcardSuffixRe.ReplaceAllString(pattern, `{$1}`)
+}
+
+func ensurePathParameters(oaPath string, existing []Parameter) []Parameter {
+	matches := pathParamNameRe.FindAllStringSubmatch(oaPath, -1)
+	if len(matches) == 0 {
+		return existing
+	}
+	declared := make(map[string]struct{}, len(existing))
+	for _, p := range existing {
+		if p.In == "path" {
+			declared[p.Name] = struct{}{}
+		}
+	}
+	for _, m := range matches {
+		name := m[1]
+		if _, ok := declared[name]; ok {
+			continue
+		}
+		declared[name] = struct{}{}
+		existing = append(existing, Parameter{
+			Name:     name,
+			In:       "path",
+			Required: true,
+			Schema:   &Schema{Type: "string"},
+		})
+	}
+	return existing
+}
+
+func cloneSecuritySchemes(in map[string]*SecurityScheme) map[string]*SecurityScheme {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]*SecurityScheme, len(in))
+	for k, v := range in {
+		if v == nil {
+			continue
+		}
+		cp := *v
+		out[k] = &cp
+	}
+	return out
 }
 
 var nonIdentRe = regexp.MustCompile(`[^a-zA-Z0-9_]+`)

@@ -1,0 +1,10 @@
+.git
+.gitignore
+*.db
+*.db-wal
+*.db-shm
+storage_data/
+coverage.out
+coverage.html
+refs/
+django-readthedocs-io-en-6.1.x.pdf

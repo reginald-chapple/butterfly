@@ -31,11 +31,15 @@ var gzipWriterPool = sync.Pool{
 }
 
 // Compress transparently gzip-compresses HTTP responses when the client sends
-// Accept-Encoding containing "gzip".
+// Accept-Encoding containing "gzip". Protocol upgrades (such as WebSockets)
+// and Server-Sent Events (text/event-stream) bypass compression automatically.
 func Compress() api.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodHead || !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			if r.Method == http.MethodHead ||
+				r.Header.Get("Upgrade") != "" ||
+				strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") ||
+				!acceptsGzip(r.Header.Get("Accept-Encoding")) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -78,7 +82,12 @@ func (g *gzipResponseWriter) WriteHeader(code int) {
 	}
 	g.wroteHeader = true
 
-	if code == http.StatusNoContent || code == http.StatusNotModified || g.Header().Get("Content-Encoding") != "" {
+	ct := strings.ToLower(g.Header().Get("Content-Type"))
+	if code == http.StatusNoContent ||
+		code == http.StatusNotModified ||
+		code == http.StatusSwitchingProtocols ||
+		g.Header().Get("Content-Encoding") != "" ||
+		strings.HasPrefix(ct, "text/event-stream") {
 		g.skipGzip = true
 		g.ResponseWriter.WriteHeader(code)
 		return
@@ -109,6 +118,13 @@ func (g *gzipResponseWriter) Close() {
 		gzipWriterPool.Put(g.gz)
 		g.gz = nil
 	}
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	_ = http.NewResponseController(g.ResponseWriter).Flush()
 }
 
 func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {

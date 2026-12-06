@@ -172,3 +172,38 @@ func TestApp_ServesOpenAPIJSONAndExcludesSelf(t *testing.T) {
 	assert.Contains(t, doc.Paths, "/ping")
 	assert.NotContains(t, doc.Paths, "/openapi.json")
 }
+
+func TestGenerate_RawMessageSecuritySchemesAndImplicitPathParams(t *testing.T) {
+	type identityLike struct {
+		ID     string          `json:"id"`
+		Traits json.RawMessage `json:"traits"`
+	}
+
+	r := api.NewRouter()
+	require.NoError(t, api.Get(r, "/accounts/{id}", func(context.Context, api.Empty) (identityLike, error) {
+		return identityLike{}, nil
+	}, api.WithName("accounts.get")))
+
+	doc := openapi.Generate(r.Routes(), openapi.Config{
+		Title:   "Codegen Test",
+		Version: "1.0.0",
+		SecuritySchemes: map[string]*openapi.SecurityScheme{
+			"bearerAuth": {Type: "http", Scheme: "bearer", BearerFormat: "JWT"},
+		},
+	})
+
+	require.Contains(t, doc.Components.SecuritySchemes, "bearerAuth")
+	assert.Equal(t, "bearer", doc.Components.SecuritySchemes["bearerAuth"].Scheme)
+
+	idSchema := doc.Components.Schemas["identityLike"]
+	require.NotNil(t, idSchema)
+	assert.Equal(t, "object", idSchema.Properties["traits"].Type)
+	assert.Equal(t, true, idSchema.Properties["traits"].AdditionalProperties)
+
+	op := doc.Paths["/accounts/{id}"]["get"]
+	require.NotNil(t, op)
+	require.Len(t, op.Parameters, 1)
+	assert.Equal(t, "id", op.Parameters[0].Name)
+	assert.Equal(t, "path", op.Parameters[0].In)
+	assert.True(t, op.Parameters[0].Required)
+}

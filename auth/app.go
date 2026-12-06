@@ -34,8 +34,10 @@ import (
 	"butterfly/auth/session"
 	"butterfly/checks"
 	"butterfly/cli"
+	"butterfly/config"
 	"butterfly/db"
 	"butterfly/db/migrate"
+	"butterfly/middleware/ratelimit"
 )
 
 // AppName is the canonical registry name for Butterfly's built-in auth app.
@@ -44,6 +46,15 @@ const AppName = "auth"
 // devFallbackSecret is used ONLY in development/test when no explicit encryption
 // key or security.secret_key is configured; auth.E001 aborts deployment if relied upon.
 const devFallbackSecret = "butterfly-dev-only-ephemeral-cipher-secret-do-not-use-in-prod"
+
+// RateLimitConfig configures token-bucket rate limiting pre-wired on auth endpoints.
+type RateLimitConfig struct {
+	Enabled           *bool
+	Store             ratelimit.Store
+	RequestsPerMinute float64
+	Burst             int
+	TrustedProxies    []string
+}
 
 // Config configures the unified Butterfly auth App.
 type Config struct {
@@ -59,6 +70,7 @@ type Config struct {
 	OAuth2         oauth2.Config
 	CookieSecure   *bool
 	AutoMiddleware bool
+	RateLimit      RateLimitConfig
 }
 
 // DefaultConfig returns secure defaults for Butterfly's built-in auth stack.
@@ -163,25 +175,46 @@ func WithAutoMiddleware(enabled bool) Option {
 	return func(c *Config) { c.AutoMiddleware = enabled }
 }
 
+// WithRateLimit customizes the pre-wired token-bucket rate limiter on auth endpoints.
+func WithRateLimit(cfg RateLimitConfig) Option {
+	return func(c *Config) { c.RateLimit = cfg }
+}
+
+// WithRateLimitStore injects a custom ratelimit.Store (e.g. RedisStore or a test MemoryStore).
+func WithRateLimitStore(store ratelimit.Store) Option {
+	return func(c *Config) { c.RateLimit.Store = store }
+}
+
+// WithRateLimitDisabled disables automatic rate limiting on auth endpoints.
+func WithRateLimitDisabled() Option {
+	return func(c *Config) {
+		disabled := false
+		c.RateLimit.Enabled = &disabled
+	}
+}
+
 // App is Butterfly's pluggable single-binary authentication & authorization app.
 type App struct {
 	cfg Config
 
-	engine     *app.Engine
-	hasher     hash.Hasher
-	cipher     authcrypto.RotatableCipher
-	jwks       *jwk.Store
-	identities *identity.Store
-	sessions   *session.Manager
-	perms      *perm.Service
-	flows      *flow.Service
-	oauth2     *oauth2.Service
+	engine         *app.Engine
+	hasher         hash.Hasher
+	cipher         authcrypto.RotatableCipher
+	jwks           *jwk.Store
+	identities     *identity.Store
+	sessions       *session.Manager
+	perms          *perm.Service
+	flows          *flow.Service
+	oauth2         *oauth2.Service
+	rateLimitStore ratelimit.Store
+	ownedRLStore   bool
 }
 
 var (
 	_ app.App              = (*App)(nil)
 	_ app.Initializer      = (*App)(nil)
 	_ app.Readier          = (*App)(nil)
+	_ app.Shutdowner       = (*App)(nil)
 	_ migrate.Registrar    = (*App)(nil)
 	_ api.RouteRegistrar   = (*App)(nil)
 	_ checks.Registrar     = (*App)(nil)
@@ -225,6 +258,9 @@ func (a *App) FlowService() *flow.Service { return a.flows }
 
 // OAuth2Service returns the wired *oauth2.Service after Init.
 func (a *App) OAuth2Service() *oauth2.Service { return a.oauth2 }
+
+// RateLimitStore returns the wired ratelimit.Store (nil if rate limiting is disabled).
+func (a *App) RateLimitStore() ratelimit.Store { return a.rateLimitStore }
 
 // Authenticator returns Butterfly's dual-client authentication middleware with
 // OAuth2 access token Bearer fallback pre-wired.
@@ -321,6 +357,28 @@ func (a *App) Init(_ context.Context, e *app.Engine) error {
 		return fmt.Errorf("initializing oauth2 service: %w", err)
 	}
 
+	if a.rateLimitingEnabled(e) {
+		if a.cfg.RateLimit.Store != nil {
+			a.rateLimitStore = a.cfg.RateLimit.Store
+		} else {
+			rlCfg := e.Config().RateLimit
+			if strings.EqualFold(strings.TrimSpace(rlCfg.Backend), config.RateLimitBackendRedis) && strings.TrimSpace(rlCfg.RedisURL) != "" {
+				rs, err := ratelimit.NewRedisStore(ratelimit.RedisConfig{
+					URL:       rlCfg.RedisURL,
+					KeyPrefix: rlCfg.KeyPrefix,
+				})
+				if err != nil {
+					return fmt.Errorf("initializing auth redis rate limit store: %w", err)
+				}
+				a.rateLimitStore = rs
+				a.ownedRLStore = true
+			} else {
+				a.rateLimitStore = ratelimit.NewMemoryStore(ratelimit.MemoryConfig{})
+				a.ownedRLStore = true
+			}
+		}
+	}
+
 	// 4. Provide all services into Engine's typed dependency container.
 	providers := []func() error{
 		func() error { return app.Provide(e, a) },
@@ -363,6 +421,14 @@ func (a *App) Ready(ctx context.Context) error {
 	return nil
 }
 
+// Shutdown closes any rate-limit store owned by auth.App.
+func (a *App) Shutdown(_ context.Context) error {
+	if a.ownedRLStore && a.rateLimitStore != nil {
+		return a.rateLimitStore.Close()
+	}
+	return nil
+}
+
 // RegisterMigrations contributes all Wave 3 auth database migrations in dependency order.
 func (a *App) RegisterMigrations(r *migrate.Registry) error {
 	return r.Register(
@@ -376,7 +442,8 @@ func (a *App) RegisterMigrations(r *migrate.Registry) error {
 }
 
 // RegisterRoutes mounts the Authenticator middleware (if enabled), the public
-// /.well-known/jwks.json endpoint, /auth/* self-service flows, and /oauth2/* endpoints.
+// /.well-known/jwks.json endpoint, /auth/* self-service flows, and /oauth2/* endpoints
+// with pre-wired token-bucket rate limiting on sensitive auth endpoints.
 func (a *App) RegisterRoutes(r *api.Router) error {
 	if a.cfg.AutoMiddleware {
 		r.Use(a.Authenticator())
@@ -384,13 +451,103 @@ func (a *App) RegisterRoutes(r *api.Router) error {
 	if err := jwk.RegisterRoutes(r, a.jwks, a.cfg.JWKSetName); err != nil {
 		return err
 	}
-	if err := flow.RegisterRoutes(r, a.flows); err != nil {
+
+	var flowOpts []flow.RouteOption
+	var oauthOpts []oauth2.RouteOption
+
+	if a.rateLimitStore != nil {
+		rpm, burst, proxies := a.effectiveRateLimitParams()
+		rate := ratelimit.PerMinute(rpm)
+
+		ipScoped := []string{
+			"auth.register",
+			"auth.login",
+			"auth.verify.request",
+			"auth.verify.confirm",
+			"auth.recovery.request",
+			"auth.recovery.confirm",
+		}
+		for _, ep := range ipScoped {
+			lim, err := ratelimit.New(ratelimit.Config{
+				Store:   a.rateLimitStore,
+				Rate:    rate,
+				Burst:   burst,
+				KeyFunc: ratelimit.WithScope(ep, ratelimit.KeyByIP(proxies...)),
+			})
+			if err != nil {
+				return fmt.Errorf("wiring rate limiter for %s: %w", ep, err)
+			}
+			flowOpts = append(flowOpts, flow.WithEndpointMiddleware(ep, lim.Middleware()))
+		}
+
+		mfaLim, err := ratelimit.New(ratelimit.Config{
+			Store:   a.rateLimitStore,
+			Rate:    rate,
+			Burst:   burst,
+			KeyFunc: ratelimit.WithScope("auth.mfa.totp.verify", ratelimit.KeyByIdentityOrIP(proxies...)),
+		})
+		if err != nil {
+			return fmt.Errorf("wiring rate limiter for auth.mfa.totp.verify: %w", err)
+		}
+		flowOpts = append(flowOpts, flow.WithEndpointMiddleware("auth.mfa.totp.verify", mfaLim.Middleware()))
+
+		for _, ep := range []string{"oauth2.token", "oauth2.revoke"} {
+			lim, err := ratelimit.New(ratelimit.Config{
+				Store:   a.rateLimitStore,
+				Rate:    rate,
+				Burst:   burst,
+				KeyFunc: ratelimit.WithScope(ep, ratelimit.KeyByIP(proxies...)),
+			})
+			if err != nil {
+				return fmt.Errorf("wiring rate limiter for %s: %w", ep, err)
+			}
+			oauthOpts = append(oauthOpts, oauth2.WithEndpointMiddleware(ep, lim.Middleware()))
+		}
+	}
+
+	if err := flow.RegisterRoutes(r, a.flows, flowOpts...); err != nil {
 		return err
 	}
-	if err := oauth2.RegisterRoutes(r, a.oauth2); err != nil {
+	if err := oauth2.RegisterRoutes(r, a.oauth2, oauthOpts...); err != nil {
 		return err
 	}
 	return nil
+}
+
+func (a *App) rateLimitingEnabled(e *app.Engine) bool {
+	if a.cfg.RateLimit.Enabled != nil {
+		return *a.cfg.RateLimit.Enabled
+	}
+	if e != nil {
+		return e.Config().RateLimit.Enabled
+	}
+	return true
+}
+
+func (a *App) effectiveRateLimitParams() (rpm float64, burst int, proxies []string) {
+	rpm = a.cfg.RateLimit.RequestsPerMinute
+	burst = a.cfg.RateLimit.Burst
+	proxies = a.cfg.RateLimit.TrustedProxies
+
+	if a.engine != nil {
+		cfgRL := a.engine.Config().RateLimit
+		if rpm <= 0 {
+			rpm = cfgRL.AuthPerMinute
+		}
+		if burst <= 0 {
+			burst = cfgRL.AuthBurst
+		}
+		if len(proxies) == 0 {
+			proxies = cfgRL.TrustedProxies
+		}
+	}
+	if rpm <= 0 {
+		rpm = 10
+	}
+	if burst <= 0 {
+		burst = 10
+	}
+	return rpm, burst, proxies
 }
 
 func (a *App) buildKeyRing(e *app.Engine) (*authcrypto.StaticKeyRing, error) {

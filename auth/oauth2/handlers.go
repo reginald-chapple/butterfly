@@ -73,15 +73,55 @@ type RevokeResponse struct {
 	Revoked bool `json:"revoked"`
 }
 
+type routeOptions struct {
+	groupMiddleware    []api.Middleware
+	endpointMiddleware map[string][]api.Middleware
+}
+
+// RouteOption customizes /oauth2/* route registration (e.g. rate limiting).
+type RouteOption func(*routeOptions)
+
+// WithGroupMiddleware attaches middleware to all /oauth2/* routes.
+func WithGroupMiddleware(mws ...api.Middleware) RouteOption {
+	return func(o *routeOptions) {
+		o.groupMiddleware = append(o.groupMiddleware, mws...)
+	}
+}
+
+// WithEndpointMiddleware attaches middleware to a specific named /oauth2/* route
+// (e.g. "oauth2.token", "oauth2.revoke").
+func WithEndpointMiddleware(routeName string, mws ...api.Middleware) RouteOption {
+	return func(o *routeOptions) {
+		if o.endpointMiddleware == nil {
+			o.endpointMiddleware = make(map[string][]api.Middleware)
+		}
+		o.endpointMiddleware[routeName] = append(o.endpointMiddleware[routeName], mws...)
+	}
+}
+
 // RegisterRoutes mounts /oauth2/authorize, /oauth2/token, and /oauth2/revoke on r.
-func RegisterRoutes(r *api.Router, svc *Service) error {
-	group := r.Group("/oauth2")
+func RegisterRoutes(r *api.Router, svc *Service, opts ...RouteOption) error {
+	var ro routeOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&ro)
+		}
+	}
+
+	group := r.Group("/oauth2", ro.groupMiddleware...)
+
+	epMW := func(name string, base ...api.Middleware) api.RouteOption {
+		combined := make([]api.Middleware, 0, len(ro.endpointMiddleware[name])+len(base))
+		combined = append(combined, ro.endpointMiddleware[name]...)
+		combined = append(combined, base...)
+		return api.WithRouteMiddleware(combined...)
+	}
 
 	if err := api.Post(group, "/authorize", svc.handleAuthorize,
 		api.WithName("oauth2.authorize"),
 		api.WithSummary("Issue an OAuth 2.1 PKCE (S256) authorization code"),
 		api.WithTags("oauth2"),
-		api.WithRouteMiddleware(session.RequireAuth()),
+		epMW("oauth2.authorize", session.RequireAuth()),
 	); err != nil {
 		return err
 	}
@@ -91,7 +131,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithSummary("Exchange an authorization code or rotate a refresh token"),
 		api.WithDescription("Supports authorization_code with PKCE S256 and rotating refresh_token with family-wide reuse detection."),
 		api.WithTags("oauth2"),
-		api.WithRouteMiddleware(noStoreHeaders(), formToJSONMiddleware()),
+		epMW("oauth2.token", noStoreHeaders(), formToJSONMiddleware()),
 	); err != nil {
 		return err
 	}
@@ -100,7 +140,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithName("oauth2.revoke"),
 		api.WithSummary("Revoke an OAuth2 refresh or access token (RFC 7009)"),
 		api.WithTags("oauth2"),
-		api.WithRouteMiddleware(noStoreHeaders(), formToJSONMiddleware()),
+		epMW("oauth2.revoke", noStoreHeaders(), formToJSONMiddleware()),
 	); err != nil {
 		return err
 	}

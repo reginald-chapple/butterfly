@@ -112,10 +112,51 @@ type TOTPVerifyRequest struct {
 	Tokenize   bool               `json:"tokenize,omitempty"`
 }
 
+type routeOptions struct {
+	groupMiddleware    []api.Middleware
+	endpointMiddleware map[string][]api.Middleware
+}
+
+// RouteOption customizes route registration for /auth/* self-service endpoints
+// (for example attaching rate-limiting middleware to login/register/recovery).
+type RouteOption func(*routeOptions)
+
+// WithGroupMiddleware attaches middleware to all /auth/* routes.
+func WithGroupMiddleware(mws ...api.Middleware) RouteOption {
+	return func(o *routeOptions) {
+		o.groupMiddleware = append(o.groupMiddleware, mws...)
+	}
+}
+
+// WithEndpointMiddleware attaches middleware to a specific named /auth/* route
+// (e.g. "auth.login", "auth.register", "auth.recovery.request").
+func WithEndpointMiddleware(routeName string, mws ...api.Middleware) RouteOption {
+	return func(o *routeOptions) {
+		if o.endpointMiddleware == nil {
+			o.endpointMiddleware = make(map[string][]api.Middleware)
+		}
+		o.endpointMiddleware[routeName] = append(o.endpointMiddleware[routeName], mws...)
+	}
+}
+
 // RegisterRoutes mounts all Wave 3 Slice 3.3 headless JSON auth endpoints on r
 // under /auth/* with full OpenAPI 3.1 metadata.
-func RegisterRoutes(r *api.Router, svc *Service) error {
-	authGroup := r.Group("/auth")
+func RegisterRoutes(r *api.Router, svc *Service, opts ...RouteOption) error {
+	var ro routeOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&ro)
+		}
+	}
+
+	authGroup := r.Group("/auth", ro.groupMiddleware...)
+
+	epMW := func(name string, base ...api.Middleware) api.RouteOption {
+		combined := make([]api.Middleware, 0, len(ro.endpointMiddleware[name])+len(base))
+		combined = append(combined, ro.endpointMiddleware[name]...)
+		combined = append(combined, base...)
+		return api.WithRouteMiddleware(combined...)
+	}
 
 	if err := api.Post(authGroup, "/register", svc.handleRegister,
 		api.WithName("auth.register"),
@@ -123,6 +164,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithDescription("Creates a new identity with an Argon2id password credential and issues a session."),
 		api.WithTags("auth"),
 		api.WithStatus(http.StatusCreated),
+		epMW("auth.register"),
 	); err != nil {
 		return err
 	}
@@ -132,6 +174,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithSummary("Authenticate with email and password"),
 		api.WithDescription("Issues a browser HttpOnly cookie + CSRF session or an API Bearer/JWT session."),
 		api.WithTags("auth"),
+		epMW("auth.login"),
 	); err != nil {
 		return err
 	}
@@ -140,7 +183,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithName("auth.logout"),
 		api.WithSummary("Revoke the current session (or all devices)"),
 		api.WithTags("auth"),
-		api.WithRouteMiddleware(session.RequireAuth()),
+		epMW("auth.logout", session.RequireAuth()),
 	); err != nil {
 		return err
 	}
@@ -150,7 +193,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithSummary("Inspect the current authenticated session"),
 		api.WithDescription("Returns active session metadata and identity; pass ?tokenize=true for a signed JWT."),
 		api.WithTags("auth"),
-		api.WithRouteMiddleware(session.RequireAuth()),
+		epMW("auth.whoami", session.RequireAuth()),
 	); err != nil {
 		return err
 	}
@@ -160,6 +203,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithSummary("Request an email verification token"),
 		api.WithTags("auth"),
 		api.WithStatus(http.StatusAccepted),
+		epMW("auth.verify.request"),
 	); err != nil {
 		return err
 	}
@@ -168,6 +212,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithName("auth.verify.confirm"),
 		api.WithSummary("Confirm email ownership with a verification token"),
 		api.WithTags("auth"),
+		epMW("auth.verify.confirm"),
 	); err != nil {
 		return err
 	}
@@ -177,6 +222,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithSummary("Request a password recovery token"),
 		api.WithTags("auth"),
 		api.WithStatus(http.StatusAccepted),
+		epMW("auth.recovery.request"),
 	); err != nil {
 		return err
 	}
@@ -185,6 +231,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithName("auth.recovery.confirm"),
 		api.WithSummary("Reset password using a recovery token"),
 		api.WithTags("auth"),
+		epMW("auth.recovery.confirm"),
 	); err != nil {
 		return err
 	}
@@ -194,7 +241,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithSummary("Enroll TOTP multi-factor authentication"),
 		api.WithDescription("Generates an encrypted 160-bit TOTP seed and otpauth:// provisioning URI."),
 		api.WithTags("auth", "mfa"),
-		api.WithRouteMiddleware(session.RequireAuth()),
+		epMW("auth.mfa.totp.setup", session.RequireAuth()),
 	); err != nil {
 		return err
 	}
@@ -203,7 +250,7 @@ func RegisterRoutes(r *api.Router, svc *Service) error {
 		api.WithName("auth.mfa.totp.verify"),
 		api.WithSummary("Verify a TOTP code and step up the session to AAL2"),
 		api.WithTags("auth", "mfa"),
-		api.WithRouteMiddleware(session.RequireAuth()),
+		epMW("auth.mfa.totp.verify", session.RequireAuth()),
 	); err != nil {
 		return err
 	}

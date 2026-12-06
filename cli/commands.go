@@ -131,11 +131,14 @@ func newRoutesCommand(rt *Runtime) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			e, cleanup, err := rt.StartAndDefer(cmd.Context(), BuildOptions{
-				Listen:        false,
-				SkipChecks:    true,
-				DisableDB:     true,
-				LogWriter:     cmd.ErrOrStderr(),
-				FlagOverrides: map[string]any{"tasks.run_workers": false},
+				Listen:     false,
+				SkipChecks: true,
+				LogWriter:  cmd.ErrOrStderr(),
+				FlagOverrides: map[string]any{
+					"database.driver":   "sqlite",
+					"database.dsn":      ":memory:",
+					"tasks.run_workers": false,
+				},
 			})
 			if err != nil {
 				return err
@@ -178,11 +181,14 @@ func newOpenAPICommand(rt *Runtime) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			e, cleanup, err := rt.StartAndDefer(cmd.Context(), BuildOptions{
-				Listen:        false,
-				SkipChecks:    true,
-				DisableDB:     true,
-				LogWriter:     cmd.ErrOrStderr(),
-				FlagOverrides: map[string]any{"tasks.run_workers": false},
+				Listen:     false,
+				SkipChecks: true,
+				LogWriter:  cmd.ErrOrStderr(),
+				FlagOverrides: map[string]any{
+					"database.driver":   "sqlite",
+					"database.dsn":      ":memory:",
+					"tasks.run_workers": false,
+				},
 			})
 			if err != nil {
 				return err
