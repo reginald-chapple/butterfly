@@ -1,0 +1,33 @@
+Butterfly
+Copyright 2026 Reginald Chapple
+
+This product is licensed under the Apache License, Version 2.0.
+
+================================================================================
+Third-Party Attributions & Acknowledgments
+================================================================================
+
+Ory Kratos, Ory Hydra, and Ory X
+Copyright © Ory Corp (https://www.ory.sh/)
+Licensed under the Apache License, Version 2.0
+https://github.com/ory/kratos
+https://github.com/ory/hydra
+https://github.com/ory/x
+
+Portions of Butterfly's authentication, session management, password hashing,
+JWK/OAuth2/OIDC primitives, cryptographic utilities, and headless identity flow
+architecture are adapted from or directly inspired by Ory Kratos, Ory Hydra,
+and Ory X. Specific adapted files retain their original Ory Corp copyright and
+Apache 2.0 license headers along with modification notices.
+
+--------------------------------------------------------------------------------
+
+Django
+Copyright (c) Django Software Foundation and individual contributors
+Licensed under the BSD 3-Clause License
+https://github.com/django/django
+
+Butterfly's batteries-included framework architecture—including its pluggable
+app registry, migration workflow, system check framework, management CLI,
+background task abstraction, storage/cache/mail interfaces, and test harness—is
+inspired by Django.
