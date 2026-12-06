@@ -31,3 +31,13 @@ Butterfly's batteries-included framework architecture—including its pluggable
 app registry, migration workflow, system check framework, management CLI,
 background task abstraction, storage/cache/mail interfaces, and test harness—is
 inspired by Django.
+
+--------------------------------------------------------------------------------
+
+htmx (v2.0.4)
+Copyright (c) 2020 Big Sky Software (https://htmx.org/)
+Licensed under the BSD 2-Clause License
+https://github.com/bigskysoftware/htmx
+
+Butterfly's web/htmx package bundles the minified htmx.min.js distribution
+(web/htmx/static/htmx.min.js) for zero-CDN, single-binary HTML/HTMX starters.
