@@ -51,6 +51,22 @@ const (
 	LogFormatJSON = "json"
 )
 
+// Supported Wave 4 battery backends.
+const (
+	TaskBackendDB     = "db"
+	TaskBackendMemory = "memory"
+
+	MailBackendConsole = "console"
+	MailBackendMemory  = "memory"
+	MailBackendSMTP    = "smtp"
+
+	StorageBackendLocal = "local"
+	StorageBackendS3    = "s3"
+
+	CacheBackendMemory = "memory"
+	CacheBackendRedis  = "redis"
+)
+
 // Config is the root typed configuration for a Butterfly application.
 type Config struct {
 	Env      string         `mapstructure:"env"`
@@ -59,6 +75,10 @@ type Config struct {
 	Database DatabaseConfig `mapstructure:"database"`
 	Log      LogConfig      `mapstructure:"log"`
 	Security SecurityConfig `mapstructure:"security"`
+	Tasks    TasksConfig    `mapstructure:"tasks"`
+	Mail     MailConfig     `mapstructure:"mail"`
+	Storage  StorageConfig  `mapstructure:"storage"`
+	Cache    CacheConfig    `mapstructure:"cache"`
 }
 
 // ServerConfig controls the HTTP server listener and timeouts.
@@ -96,10 +116,54 @@ type LogConfig struct {
 
 // SecurityConfig controls secret keys, CORS, and cookie defaults.
 type SecurityConfig struct {
-	SecretKey        string   `mapstructure:"secret_key"`
-	AllowedOrigins   []string `mapstructure:"allowed_origins"`
-	AllowCredentials bool     `mapstructure:"allow_credentials"`
-	CookieSecure     bool     `mapstructure:"cookie_secure"`
+	SecretKey          string   `mapstructure:"secret_key"`
+	SecretKeyFallbacks []string `mapstructure:"secret_key_fallbacks"`
+	AllowedOrigins     []string `mapstructure:"allowed_origins"`
+	AllowCredentials   bool     `mapstructure:"allow_credentials"`
+	CookieSecure       bool     `mapstructure:"cookie_secure"`
+}
+
+// TasksConfig configures Butterfly's background task queue and worker pool.
+type TasksConfig struct {
+	Backend       string        `mapstructure:"backend"`
+	RunWorkers    bool          `mapstructure:"run_workers"`
+	Concurrency   int           `mapstructure:"concurrency"`
+	Queues        []string      `mapstructure:"queues"`
+	PollInterval  time.Duration `mapstructure:"poll_interval"`
+	LeaseDuration time.Duration `mapstructure:"lease_duration"`
+}
+
+// MailConfig configures Butterfly's pluggable email delivery backend.
+type MailConfig struct {
+	Backend      string `mapstructure:"backend"`
+	From         string `mapstructure:"from"`
+	SMTPHost     string `mapstructure:"smtp_host"`
+	SMTPPort     int    `mapstructure:"smtp_port"`
+	SMTPUsername string `mapstructure:"smtp_username"`
+	SMTPPassword string `mapstructure:"smtp_password"`
+	SMTPTLSMode  string `mapstructure:"smtp_tls_mode"`
+}
+
+// StorageConfig configures Butterfly's pluggable file storage backend.
+type StorageConfig struct {
+	Backend           string `mapstructure:"backend"`
+	LocalRoot         string `mapstructure:"local_root"`
+	BaseURL           string `mapstructure:"base_url"`
+	S3Bucket          string `mapstructure:"s3_bucket"`
+	S3Region          string `mapstructure:"s3_region"`
+	S3Endpoint        string `mapstructure:"s3_endpoint"`
+	S3AccessKeyID     string `mapstructure:"s3_access_key_id"`
+	S3SecretAccessKey string `mapstructure:"s3_secret_access_key"`
+	S3UsePathStyle    bool   `mapstructure:"s3_use_path_style"`
+}
+
+// CacheConfig configures Butterfly's pluggable caching backend.
+type CacheConfig struct {
+	Backend    string        `mapstructure:"backend"`
+	MaxEntries int           `mapstructure:"max_entries"`
+	DefaultTTL time.Duration `mapstructure:"default_ttl"`
+	KeyPrefix  string        `mapstructure:"key_prefix"`
+	RedisURL   string        `mapstructure:"redis_url"`
 }
 
 // Default returns a Config populated with safe development defaults
@@ -131,10 +195,35 @@ func Default() Config {
 			AddSource: false,
 		},
 		Security: SecurityConfig{
-			SecretKey:        "",
-			AllowedOrigins:   []string{},
-			AllowCredentials: false,
-			CookieSecure:     false,
+			SecretKey:          "",
+			SecretKeyFallbacks: []string{},
+			AllowedOrigins:     []string{},
+			AllowCredentials:   false,
+			CookieSecure:       false,
+		},
+		Tasks: TasksConfig{
+			Backend:       TaskBackendDB,
+			RunWorkers:    true,
+			Concurrency:   4,
+			Queues:        []string{"default"},
+			PollInterval:  500 * time.Millisecond,
+			LeaseDuration: 5 * time.Minute,
+		},
+		Mail: MailConfig{
+			Backend:     MailBackendConsole,
+			From:        "noreply@localhost",
+			SMTPPort:    587,
+			SMTPTLSMode: "starttls",
+		},
+		Storage: StorageConfig{
+			Backend:   StorageBackendLocal,
+			LocalRoot: "./storage_data",
+			S3Region:  "us-east-1",
+		},
+		Cache: CacheConfig{
+			Backend:    CacheBackendMemory,
+			MaxEntries: 10000,
+			DefaultTTL: 5 * time.Minute,
 		},
 	}
 }
@@ -173,7 +262,28 @@ func (c Config) Redacted() Config {
 	if out.Security.SecretKey != "" {
 		out.Security.SecretKey = "[REDACTED]"
 	}
+	if len(out.Security.SecretKeyFallbacks) > 0 {
+		redactedFallbacks := make([]string, len(out.Security.SecretKeyFallbacks))
+		for i, k := range out.Security.SecretKeyFallbacks {
+			if k != "" {
+				redactedFallbacks[i] = "[REDACTED]"
+			}
+		}
+		out.Security.SecretKeyFallbacks = redactedFallbacks
+	}
 	out.Database.DSN = redactDSN(out.Database.DSN)
+	if out.Mail.SMTPPassword != "" {
+		out.Mail.SMTPPassword = "[REDACTED]"
+	}
+	if out.Storage.S3AccessKeyID != "" {
+		out.Storage.S3AccessKeyID = "[REDACTED]"
+	}
+	if out.Storage.S3SecretAccessKey != "" {
+		out.Storage.S3SecretAccessKey = "[REDACTED]"
+	}
+	if out.Cache.RedisURL != "" {
+		out.Cache.RedisURL = redactDSN(out.Cache.RedisURL)
+	}
 	return out
 }
 
@@ -247,6 +357,48 @@ func (c *Config) Validate() error {
 		if len(c.Security.SecretKey) < 32 {
 			errs = append(errs, errors.New("security.secret_key must be at least 32 bytes in production"))
 		}
+	}
+
+	if c.Tasks.Backend != "" {
+		c.Tasks.Backend = strings.ToLower(strings.TrimSpace(c.Tasks.Backend))
+		if c.Tasks.Backend != TaskBackendDB && c.Tasks.Backend != TaskBackendMemory {
+			errs = append(errs, fmt.Errorf("tasks.backend %q must be db or memory", c.Tasks.Backend))
+		}
+	}
+	if c.Tasks.Concurrency < 0 {
+		errs = append(errs, errors.New("tasks.concurrency must be >= 0"))
+	}
+	if c.Tasks.PollInterval < 0 {
+		errs = append(errs, errors.New("tasks.poll_interval must be >= 0"))
+	}
+
+	if c.Mail.Backend != "" {
+		c.Mail.Backend = strings.ToLower(strings.TrimSpace(c.Mail.Backend))
+		switch c.Mail.Backend {
+		case MailBackendConsole, MailBackendMemory, MailBackendSMTP:
+		default:
+			errs = append(errs, fmt.Errorf("mail.backend %q must be console, memory, or smtp", c.Mail.Backend))
+		}
+	}
+	if c.Mail.SMTPPort < 0 || c.Mail.SMTPPort > 65535 {
+		errs = append(errs, fmt.Errorf("mail.smtp_port %d must be between 0 and 65535", c.Mail.SMTPPort))
+	}
+
+	if c.Storage.Backend != "" {
+		c.Storage.Backend = strings.ToLower(strings.TrimSpace(c.Storage.Backend))
+		if c.Storage.Backend != StorageBackendLocal && c.Storage.Backend != StorageBackendS3 {
+			errs = append(errs, fmt.Errorf("storage.backend %q must be local or s3", c.Storage.Backend))
+		}
+	}
+
+	if c.Cache.Backend != "" {
+		c.Cache.Backend = strings.ToLower(strings.TrimSpace(c.Cache.Backend))
+		if c.Cache.Backend != CacheBackendMemory && c.Cache.Backend != CacheBackendRedis {
+			errs = append(errs, fmt.Errorf("cache.backend %q must be memory or redis", c.Cache.Backend))
+		}
+	}
+	if c.Cache.MaxEntries < 0 {
+		errs = append(errs, errors.New("cache.max_entries must be >= 0"))
 	}
 
 	if len(errs) > 0 {

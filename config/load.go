@@ -186,9 +186,41 @@ func setDefaults(v *viper.Viper, d Config) {
 	v.SetDefault("log.add_source", d.Log.AddSource)
 
 	v.SetDefault("security.secret_key", d.Security.SecretKey)
+	v.SetDefault("security.secret_key_fallbacks", d.Security.SecretKeyFallbacks)
 	v.SetDefault("security.allowed_origins", d.Security.AllowedOrigins)
 	v.SetDefault("security.allow_credentials", d.Security.AllowCredentials)
 	v.SetDefault("security.cookie_secure", d.Security.CookieSecure)
+
+	v.SetDefault("tasks.backend", d.Tasks.Backend)
+	v.SetDefault("tasks.run_workers", d.Tasks.RunWorkers)
+	v.SetDefault("tasks.concurrency", d.Tasks.Concurrency)
+	v.SetDefault("tasks.queues", d.Tasks.Queues)
+	v.SetDefault("tasks.poll_interval", d.Tasks.PollInterval)
+	v.SetDefault("tasks.lease_duration", d.Tasks.LeaseDuration)
+
+	v.SetDefault("mail.backend", d.Mail.Backend)
+	v.SetDefault("mail.from", d.Mail.From)
+	v.SetDefault("mail.smtp_host", d.Mail.SMTPHost)
+	v.SetDefault("mail.smtp_port", d.Mail.SMTPPort)
+	v.SetDefault("mail.smtp_username", d.Mail.SMTPUsername)
+	v.SetDefault("mail.smtp_password", d.Mail.SMTPPassword)
+	v.SetDefault("mail.smtp_tls_mode", d.Mail.SMTPTLSMode)
+
+	v.SetDefault("storage.backend", d.Storage.Backend)
+	v.SetDefault("storage.local_root", d.Storage.LocalRoot)
+	v.SetDefault("storage.base_url", d.Storage.BaseURL)
+	v.SetDefault("storage.s3_bucket", d.Storage.S3Bucket)
+	v.SetDefault("storage.s3_region", d.Storage.S3Region)
+	v.SetDefault("storage.s3_endpoint", d.Storage.S3Endpoint)
+	v.SetDefault("storage.s3_access_key_id", d.Storage.S3AccessKeyID)
+	v.SetDefault("storage.s3_secret_access_key", d.Storage.S3SecretAccessKey)
+	v.SetDefault("storage.s3_use_path_style", d.Storage.S3UsePathStyle)
+
+	v.SetDefault("cache.backend", d.Cache.Backend)
+	v.SetDefault("cache.max_entries", d.Cache.MaxEntries)
+	v.SetDefault("cache.default_ttl", d.Cache.DefaultTTL)
+	v.SetDefault("cache.key_prefix", d.Cache.KeyPrefix)
+	v.SetDefault("cache.redis_url", d.Cache.RedisURL)
 }
 
 func applyDatabaseURLFallback(v *viper.Viper, envPrefix string, overrides map[string]any) {

@@ -142,6 +142,7 @@ func NewTestApp(t testing.TB, opts ...Option) *TestApp {
 	cfg.Database.DSN = ":memory:"
 	cfg.Database.MaxOpenConns = 1
 	cfg.Database.MaxIdleConns = 1
+	cfg.Tasks.RunWorkers = false
 	if o.configHook != nil {
 		o.configHook(&cfg)
 	}

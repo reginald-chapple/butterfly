@@ -74,9 +74,10 @@ func newCreateSuperuserCommand(rt *cli.Runtime) *cobra.Command {
 			}
 
 			engine, cleanup, err := rt.StartAndDefer(cmd.Context(), cli.BuildOptions{
-				EnableDB:   true,
-				SkipChecks: true,
-				LogWriter:  io.Discard,
+				EnableDB:      true,
+				SkipChecks:    true,
+				LogWriter:     io.Discard,
+				FlagOverrides: map[string]any{"tasks.run_workers": false},
 			})
 			if err != nil {
 				return err

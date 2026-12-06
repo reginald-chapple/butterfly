@@ -196,9 +196,20 @@ func TestConfig_RedactedSecretKey(t *testing.T) {
 	cfg := config.Default()
 	cfg.Env = config.EnvProduction
 	cfg.Security.SecretKey = "0123456789abcdef0123456789abcdef"
+	cfg.Security.SecretKeyFallbacks = []string{"old-key-0123456789abcdef01234567"}
+	cfg.Mail.SMTPPassword = "smtp-super-secret"
+	cfg.Storage.S3AccessKeyID = "AKIASECRET"
+	cfg.Storage.S3SecretAccessKey = "s3-super-secret"
+	cfg.Cache.RedisURL = "rediss://default:redispass@redis.example.com:6379/0"
 	require.NoError(t, cfg.Validate())
 
 	redacted := cfg.Redacted()
 	assert.Equal(t, "[REDACTED]", redacted.Security.SecretKey)
+	assert.Equal(t, []string{"[REDACTED]"}, redacted.Security.SecretKeyFallbacks)
+	assert.Equal(t, "[REDACTED]", redacted.Mail.SMTPPassword)
+	assert.Equal(t, "[REDACTED]", redacted.Storage.S3AccessKeyID)
+	assert.Equal(t, "[REDACTED]", redacted.Storage.S3SecretAccessKey)
+	assert.Contains(t, redacted.Cache.RedisURL, "REDACTED")
+	assert.NotContains(t, redacted.Cache.RedisURL, "redispass")
 	assert.Equal(t, "0123456789abcdef0123456789abcdef", cfg.Security.SecretKey)
 }

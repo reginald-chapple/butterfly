@@ -35,19 +35,25 @@ func newServeCommand(rt *Runtime) *cobra.Command {
 		host       string
 		port       int
 		skipChecks bool
+		noWorker   bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Start the HTTP API server",
+		Short: "Start the HTTP API server (and in-process task worker pool)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			overrides := map[string]any{}
+			if noWorker {
+				overrides["tasks.run_workers"] = false
+			}
 			e, err := rt.BuildEngine(BuildOptions{
-				Listen:       true,
-				SkipChecks:   skipChecks,
-				HostOverride: host,
-				PortOverride: port,
-				LogWriter:    cmd.ErrOrStderr(),
+				Listen:        true,
+				SkipChecks:    skipChecks,
+				HostOverride:  host,
+				PortOverride:  port,
+				LogWriter:     cmd.ErrOrStderr(),
+				FlagOverrides: overrides,
 			})
 			if err != nil {
 				return err
@@ -59,6 +65,7 @@ func newServeCommand(rt *Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&host, "host", "", "override server bind host")
 	cmd.Flags().IntVar(&port, "port", 0, "override server bind port")
 	cmd.Flags().BoolVar(&skipChecks, "skip-checks", false, "skip startup system checks")
+	cmd.Flags().BoolVar(&noWorker, "no-worker", false, "disable the in-process background task worker pool")
 	return cmd
 }
 
@@ -81,9 +88,10 @@ func newCheckCommand(rt *Runtime) *cobra.Command {
 			}
 
 			e, cleanup, err := rt.StartAndDefer(cmd.Context(), BuildOptions{
-				Listen:     false,
-				SkipChecks: true,
-				LogWriter:  cmd.ErrOrStderr(),
+				Listen:        false,
+				SkipChecks:    true,
+				LogWriter:     cmd.ErrOrStderr(),
+				FlagOverrides: map[string]any{"tasks.run_workers": false},
 			})
 			if err != nil {
 				return err
@@ -123,10 +131,11 @@ func newRoutesCommand(rt *Runtime) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			e, cleanup, err := rt.StartAndDefer(cmd.Context(), BuildOptions{
-				Listen:     false,
-				SkipChecks: true,
-				DisableDB:  true,
-				LogWriter:  cmd.ErrOrStderr(),
+				Listen:        false,
+				SkipChecks:    true,
+				DisableDB:     true,
+				LogWriter:     cmd.ErrOrStderr(),
+				FlagOverrides: map[string]any{"tasks.run_workers": false},
 			})
 			if err != nil {
 				return err
@@ -169,10 +178,11 @@ func newOpenAPICommand(rt *Runtime) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			e, cleanup, err := rt.StartAndDefer(cmd.Context(), BuildOptions{
-				Listen:     false,
-				SkipChecks: true,
-				DisableDB:  true,
-				LogWriter:  cmd.ErrOrStderr(),
+				Listen:        false,
+				SkipChecks:    true,
+				DisableDB:     true,
+				LogWriter:     cmd.ErrOrStderr(),
+				FlagOverrides: map[string]any{"tasks.run_workers": false},
 			})
 			if err != nil {
 				return err
@@ -232,10 +242,11 @@ func newMigrateCommand(rt *Runtime) *cobra.Command {
 			}
 
 			e, cleanup, err := rt.StartAndDefer(cmd.Context(), BuildOptions{
-				Listen:     false,
-				SkipChecks: true,
-				EnableDB:   true,
-				LogWriter:  cmd.ErrOrStderr(),
+				Listen:        false,
+				SkipChecks:    true,
+				EnableDB:      true,
+				LogWriter:     cmd.ErrOrStderr(),
+				FlagOverrides: map[string]any{"tasks.run_workers": false},
 			})
 			if err != nil {
 				return err

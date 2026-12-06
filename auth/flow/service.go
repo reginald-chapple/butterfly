@@ -276,6 +276,11 @@ func (s *Service) SetCodeSender(sender CodeSender) {
 	s.cfg.CodeSender = sender
 }
 
+// HasCodeSender reports whether an out-of-band CodeSender is currently configured.
+func (s *Service) HasCodeSender() bool {
+	return s.cfg.CodeSender != nil
+}
+
 // AuthResult is returned by Register and Login flows.
 type AuthResult struct {
 	Identity    *identity.Identity
