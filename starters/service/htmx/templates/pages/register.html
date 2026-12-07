@@ -1,0 +1,25 @@
+{{ define "content" }}
+<div class="bf-container-sm">
+  <div class="bf-card">
+    <h1 style="margin-top: 0;">Create account</h1>
+    {{ if .Errors.Detail }}
+      <div class="bf-alert bf-alert-error">{{ .Errors.Detail }}</div>
+    {{ end }}
+    <form method="post" action="/register">
+      {{ csrfField .CSRFToken }}
+      <div class="bf-field">
+        <label for="email">Email</label>
+        <input id="email" type="email" name="email" value="{{ .Data.Email }}" class="bf-input" required>
+        {{ if hasError .Errors "email" }}<span class="bf-field-error">{{ firstError .Errors "email" }}</span>{{ end }}
+      </div>
+      <div class="bf-field">
+        <label for="password">Password</label>
+        <input id="password" type="password" name="password" class="bf-input" required>
+        {{ if hasError .Errors "password" }}<span class="bf-field-error">{{ firstError .Errors "password" }}</span>{{ end }}
+      </div>
+      <button type="submit" class="bf-btn" style="width: 100%;">Create account</button>
+    </form>
+    <p class="bf-muted" style="margin-top: 1rem;">Already have an account? <a href="/login">Sign in</a>.</p>
+  </div>
+</div>
+{{ end }}

@@ -26,6 +26,7 @@ import (
 
 	"butterfly/starters/dtc"
 	"butterfly/starters/minimal"
+	"butterfly/starters/service"
 )
 
 // Supported UI/API template flavors for Butterfly starters.
@@ -75,6 +76,14 @@ var builtinStarters = []Starter{
 		Summary:   "Level 1 starter: Catalog & variants, signed guest-to-user cart, promo codes, atomic TTL inventory holds, DevGateway/Stripe checkout, admin, OpenAPI 3.1, and optional HTMX storefront.",
 		Templates: []string{TemplateHTMX, TemplateHeadless},
 		FS:        dtc.FS,
+	},
+	{
+		Name:      "service",
+		Level:     2,
+		Title:     "Service Booking & Scheduling",
+		Summary:   "Level 2 starter: Services & add-ons, DST-safe slot generation with buffers, atomic slot holds & conflict exclusion, deposits & prepaid packages, reminder tasks, auth/perm staff portal, OpenAPI 3.1, and optional HTMX slot picker.",
+		Templates: []string{TemplateHTMX, TemplateHeadless},
+		FS:        service.FS,
 	},
 }
 

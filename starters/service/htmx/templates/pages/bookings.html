@@ -1,0 +1,38 @@
+{{ define "content" }}
+<div class="bf-container">
+  <h1>My Bookings</h1>
+
+  {{ if .Data.Credits }}
+    <div class="bf-card">
+      <h2 style="margin-top: 0;">Prepaid Session Credits</h2>
+      {{ range .Data.Credits }}
+        <p style="margin: 0.25rem 0;">
+          <strong>{{ .PackageTitle }}</strong>: {{ .RemainingSessions }} of {{ .TotalSessions }} sessions remaining
+        </p>
+      {{ end }}
+    </div>
+  {{ end }}
+
+  <div class="bf-stack">
+    {{ if .Data.Bookings }}
+      {{ range .Data.Bookings }}
+        <div class="bf-card bf-row">
+          <div>
+            <h3 style="margin: 0 0 0.25rem 0;">
+              <a href="/bookings/{{ .ID }}">{{ .BookingNumber }} — {{ .ServiceTitle }}</a>
+            </h3>
+            <p class="bf-muted" style="margin: 0;">
+              With {{ .ProviderName }} &middot; {{ .LocalStart }} &middot; Status: <strong>{{ .Status }}</strong>
+            </p>
+          </div>
+          <a class="bf-btn bf-btn-secondary bf-btn-sm" href="/bookings/{{ .ID }}">Manage</a>
+        </div>
+      {{ end }}
+    {{ else }}
+      <div class="bf-card">
+        <p class="bf-muted">You have no bookings yet. <a href="/">Browse services</a> to schedule an appointment.</p>
+      </div>
+    {{ end }}
+  </div>
+</div>
+{{ end }}

@@ -1,0 +1,45 @@
+{{ define "slot_picker" }}
+<div id="slot-picker" class="bf-card">
+  <div class="bf-row" style="margin-bottom: 1rem;">
+    <div>
+      <h3 style="margin: 0;">Available Times — {{ .Data.SelectedProvider.Name }}</h3>
+      <span class="bf-muted">Timezone: {{ .Data.SelectedProvider.Timezone }} &middot; Starting {{ .Data.SelectedDate }} ({{ .Data.ViewMode }} view)</span>
+    </div>
+    <div class="bf-row">
+      <button type="button"
+              class="bf-btn bf-btn-secondary bf-btn-sm"
+              hx-get="/services/{{ .Data.Service.Slug }}/slots?provider_id={{ .Data.SelectedProvider.ID }}&date={{ .Data.PrevDate }}&view={{ .Data.ViewMode }}"
+              hx-target="#slot-picker"
+              hx-swap="outerHTML">&larr; Prev</button>
+      <button type="button"
+              class="bf-btn bf-btn-secondary bf-btn-sm"
+              hx-get="/services/{{ .Data.Service.Slug }}/slots?provider_id={{ .Data.SelectedProvider.ID }}&date={{ .Data.NextDate }}&view={{ .Data.ViewMode }}"
+              hx-target="#slot-picker"
+              hx-swap="outerHTML">Next &rarr;</button>
+      <button type="button"
+              class="bf-btn bf-btn-secondary bf-btn-sm"
+              hx-get="/services/{{ .Data.Service.Slug }}/slots?provider_id={{ .Data.SelectedProvider.ID }}&date={{ .Data.SelectedDate }}&view=day"
+              hx-target="#slot-picker"
+              hx-swap="outerHTML">Day</button>
+      <button type="button"
+              class="bf-btn bf-btn-secondary bf-btn-sm"
+              hx-get="/services/{{ .Data.Service.Slug }}/slots?provider_id={{ .Data.SelectedProvider.ID }}&date={{ .Data.SelectedDate }}&view=week"
+              hx-target="#slot-picker"
+              hx-swap="outerHTML">Week</button>
+    </div>
+  </div>
+
+  {{ if .Data.Slots }}
+    <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0.5rem;">
+      {{ range .Data.Slots }}
+        <a class="bf-btn bf-btn-secondary"
+           href="/book?service_slug={{ $.Data.Service.Slug }}&provider_id={{ $.Data.SelectedProvider.ID }}&start_at={{ .Start.Format "2006-01-02T15:04:05Z07:00" }}">
+          {{ .LocalStart }}
+        </a>
+      {{ end }}
+    </div>
+  {{ else }}
+    <p class="bf-muted">No open slots in this window. Try another day or provider.</p>
+  {{ end }}
+</div>
+{{ end }}

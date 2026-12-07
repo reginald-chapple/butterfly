@@ -147,6 +147,28 @@ func TestScaffoldSmokeGate(t *testing.T) {
 					} {
 						assert.Contains(t, doc.Paths, required, "missing expected DTC OpenAPI path %q", required)
 					}
+				case "service":
+					for _, required := range []string{
+						"/api/v1/services",
+						"/api/v1/services/{slug}",
+						"/api/v1/providers",
+						"/api/v1/slots",
+						"/api/v1/slots/hold",
+						"/api/v1/bookings",
+						"/api/v1/bookings/{id}",
+						"/api/v1/bookings/{id}/reschedule",
+						"/api/v1/bookings/{id}/cancel",
+						"/api/v1/packages",
+						"/api/v1/packages/{slug}/purchase",
+						"/api/v1/credits",
+						"/api/v1/payments/webhook/{provider}",
+						"/api/v1/staff/bookings",
+						"/api/v1/staff/bookings/{id}/status",
+						"/api/v1/staff/providers/{id}/availability",
+						"/api/v1/staff/providers/{id}/overrides",
+					} {
+						assert.Contains(t, doc.Paths, required, "missing expected service OpenAPI path %q", required)
+					}
 				}
 
 				// HTML/HTMX/static routes must NEVER leak into OpenAPI.
@@ -163,6 +185,12 @@ func TestScaffoldSmokeGate(t *testing.T) {
 					"/orders/{id}",
 					"/products/{slug}",
 					"/products/{slug}/variant",
+					"/services/{slug}",
+					"/services/{slug}/slots",
+					"/book",
+					"/bookings",
+					"/bookings/{id}",
+					"/staff/schedule",
 					"/static/{path...}",
 				} {
 					assert.NotContains(t, doc.Paths, forbidden, "HTML/static route %q leaked into OpenAPI", forbidden)

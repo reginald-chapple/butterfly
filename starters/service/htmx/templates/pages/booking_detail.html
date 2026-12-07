@@ -1,0 +1,62 @@
+{{ define "content" }}
+<div class="bf-container">
+  <p><a href="/bookings">&larr; Back to my bookings</a></p>
+
+  {{ if .Errors.Detail }}
+    <div class="bf-alert bf-alert-error">{{ .Errors.Detail }}</div>
+  {{ end }}
+
+  <div class="bf-card">
+    <div class="bf-row">
+      <div>
+        <h1 style="margin: 0 0 0.25rem 0;">{{ .Data.Booking.BookingNumber }} — {{ .Data.Booking.ServiceTitle }}</h1>
+        <p class="bf-muted" style="margin: 0;">
+          Provider: <strong>{{ .Data.Booking.ProviderName }}</strong> &middot;
+          Time: <strong>{{ .Data.Booking.LocalStart }}</strong> ({{ .Data.Booking.Timezone }})
+        </p>
+      </div>
+      <strong>Status: {{ .Data.Booking.Status }}</strong>
+    </div>
+
+    <hr style="border: 0; border-top: 1px solid var(--bf-border); margin: 1rem 0;">
+    <p style="margin: 0.25rem 0;">Subtotal: {{ .Data.Booking.SubtotalDisplay }} &middot; Paid: {{ .Data.Booking.PaidDisplay }}</p>
+    {{ if gt .Data.Booking.RefundCents 0 }}
+      <p style="margin: 0.25rem 0;">Refunded: {{ .Data.Booking.RefundDisplay }} &middot; Late Fee: {{ .Data.Booking.CancellationFeeDisp }}</p>
+    {{ end }}
+    {{ if .Data.Booking.UsedCreditID }}
+      <p class="bf-muted" style="margin: 0.25rem 0;">Paid with prepaid package credit ({{ .Data.Booking.UsedCreditID }})</p>
+    {{ end }}
+  </div>
+
+  {{ if or (eq .Data.Booking.Status "confirmed") (eq .Data.Booking.Status "pending") }}
+    <div class="bf-card">
+      <h2 style="margin-top: 0;">Reschedule Appointment</h2>
+      <form method="post" action="/bookings/{{ .Data.Booking.ID }}/reschedule">
+        {{ csrfField .CSRFToken }}
+        <div class="bf-field">
+          <label for="provider_id">Provider</label>
+          <select id="provider_id" name="provider_id" class="bf-select">
+            {{ range .Data.Providers }}
+              <option value="{{ .ID }}" {{ if eq .ID $.Data.Booking.ProviderID }}selected{{ end }}>{{ .Name }} ({{ .Timezone }})</option>
+            {{ end }}
+          </select>
+        </div>
+        <div class="bf-field">
+          <label for="start_at">New Start Time (RFC3339 UTC)</label>
+          <input id="start_at" name="start_at" class="bf-input" value="{{ .Data.RescheduleAt }}" required>
+        </div>
+        <button type="submit" class="bf-btn">Reschedule</button>
+      </form>
+    </div>
+
+    <div class="bf-card">
+      <h2 style="margin-top: 0;">Cancel Appointment</h2>
+      <p class="bf-muted">Free cancellation up to 24 hours before your appointment; late cancellations incur a 50% fee.</p>
+      <form method="post" action="/bookings/{{ .Data.Booking.ID }}/cancel">
+        {{ csrfField .CSRFToken }}
+        <button type="submit" class="bf-btn bf-btn-secondary">Cancel Booking</button>
+      </form>
+    </div>
+  {{ end }}
+</div>
+{{ end }}

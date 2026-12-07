@@ -1,0 +1,7 @@
+{{ define "content" }}
+<div class="bf-container">
+  <p><a href="/services/{{ .Data.Service.Slug }}">&larr; Back to slots</a></p>
+  <h1>Confirm Your Appointment</h1>
+  {{ template "book_form" . }}
+</div>
+{{ end }}

@@ -1,0 +1,66 @@
+{{ define "content" }}
+<div class="bf-container">
+  <p><a href="/">&larr; All services</a></p>
+
+  <div class="bf-card">
+    <h1 style="margin: 0 0 0.5rem 0;">{{ .Data.Service.Title }}</h1>
+    <p class="bf-muted">{{ .Data.Service.Description }}</p>
+    <p>
+      <strong>{{ .Data.Service.DurationMinutes }} min</strong>
+      &middot; {{ .Data.Service.PriceDisplay }}
+      {{ if gt .Data.Service.DepositCents 0 }}&middot; Deposit option: {{ .Data.Service.DepositDisplay }}{{ end }}
+    </p>
+  </div>
+
+  <form class="bf-card"
+        hx-get="/services/{{ .Data.Service.Slug }}/slots"
+        hx-target="#slot-picker"
+        hx-swap="outerHTML"
+        hx-trigger="change, submit">
+    <div class="bf-row">
+      <div class="bf-field" style="flex: 1; min-width: 200px;">
+        <label for="provider_id">Specialist</label>
+        <select id="provider_id" name="provider_id" class="bf-select">
+          {{ range .Data.Providers }}
+            <option value="{{ .ID }}" {{ if eq .ID $.Data.SelectedProvider.ID }}selected{{ end }}>
+              {{ .Name }} ({{ .Timezone }})
+            </option>
+          {{ end }}
+        </select>
+      </div>
+      <div class="bf-field" style="flex: 1; min-width: 160px;">
+        <label for="date">Start Date</label>
+        <input id="date" type="date" name="date" value="{{ .Data.SelectedDate }}" class="bf-input">
+      </div>
+      <div class="bf-field" style="flex: 0.7; min-width: 120px;">
+        <label for="view">Window</label>
+        <select id="view" name="view" class="bf-select">
+          <option value="day" {{ if eq .Data.ViewMode "day" }}selected{{ end }}>Day</option>
+          <option value="week" {{ if eq .Data.ViewMode "week" }}selected{{ end }}>Week</option>
+        </select>
+      </div>
+    </div>
+
+    {{ if .Data.Service.Addons }}
+      <div class="bf-field" style="margin-top: 0.5rem;">
+        <label>Optional Add-ons</label>
+        <div class="bf-row" style="justify-content: flex-start;">
+          {{ range .Data.Service.Addons }}
+            <label style="font-weight: normal;">
+              <input type="checkbox" name="addon_ids" value="{{ .ID }}">
+              {{ .Title }} (+{{ .ExtraMinutes }}m, {{ .PriceDisplay }})
+            </label>
+          {{ end }}
+        </div>
+      </div>
+    {{ end }}
+  </form>
+
+  <div id="slot-picker"
+       hx-get="/services/{{ .Data.Service.Slug }}/slots?provider_id={{ .Data.SelectedProvider.ID }}&date={{ .Data.SelectedDate }}&view={{ .Data.ViewMode }}"
+       hx-trigger="load"
+       hx-swap="outerHTML">
+    <div class="bf-card"><p class="bf-muted">Loading live slots...</p></div>
+  </div>
+</div>
+{{ end }}

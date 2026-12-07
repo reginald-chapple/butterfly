@@ -1,0 +1,175 @@
+package main
+
+import (
+	"[[ .ButterflyModule ]]/commerce/holds"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/commerce/scheduling"
+	"[[ .ButterflyModule ]]/db/migrate"
+)
+
+// RegisterMigrations registers Butterfly's reusable commerce primitive
+// migrations (payments, holds, scheduling) and the project-owned service
+// booking schema. All DDL statements are compatible with both SQLite WAL and
+// PostgreSQL.
+func (s *ServiceApp) RegisterMigrations(r *migrate.Registry) error {
+	return r.Register(
+		payments.Migration(),
+		holds.Migration(),
+		scheduling.Migration(),
+		migrate.Migration{
+			App:         "service",
+			ID:          "0001_initial",
+			Description: "create service booking catalog, providers, availability, packages, credits, and bookings tables",
+			Dependencies: []migrate.Key{
+				{App: "auth", ID: "0002_identity"},
+				{App: "auth", ID: "0005_perm"},
+				{App: payments.MigrationAppName, ID: "0001_initial"},
+				{App: holds.MigrationAppName, ID: "0001_initial"},
+				{App: scheduling.MigrationAppName, ID: "0001_initial"},
+			},
+			UpSQL: migrate.SQL{
+				Shared: `
+CREATE TABLE IF NOT EXISTS svc_services (
+	id                    TEXT    PRIMARY KEY,
+	slug                  TEXT    NOT NULL UNIQUE,
+	title                 TEXT    NOT NULL,
+	description           TEXT    NOT NULL DEFAULT '',
+	duration_minutes      INTEGER NOT NULL,
+	buffer_before_minutes INTEGER NOT NULL DEFAULT 0,
+	buffer_after_minutes  INTEGER NOT NULL DEFAULT 0,
+	price_cents           BIGINT  NOT NULL,
+	deposit_cents         BIGINT  NOT NULL DEFAULT 0,
+	currency              TEXT    NOT NULL DEFAULT 'USD',
+	active                BOOLEAN NOT NULL DEFAULT TRUE,
+	created_at            TEXT    NOT NULL,
+	updated_at            TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_svc_services_active_created ON svc_services (active, created_at);
+
+CREATE TABLE IF NOT EXISTS svc_addons (
+	id            TEXT    PRIMARY KEY,
+	service_id    TEXT    NOT NULL REFERENCES svc_services(id) ON DELETE CASCADE,
+	slug          TEXT    NOT NULL UNIQUE,
+	title         TEXT    NOT NULL,
+	extra_minutes INTEGER NOT NULL DEFAULT 0,
+	price_cents   BIGINT  NOT NULL,
+	currency      TEXT    NOT NULL DEFAULT 'USD',
+	active        BOOLEAN NOT NULL DEFAULT TRUE,
+	created_at    TEXT    NOT NULL,
+	updated_at    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_svc_addons_service ON svc_addons (service_id, active);
+
+CREATE TABLE IF NOT EXISTS svc_providers (
+	id          TEXT    PRIMARY KEY,
+	identity_id TEXT    REFERENCES auth_identities(id) ON DELETE SET NULL,
+	slug        TEXT    NOT NULL UNIQUE,
+	name        TEXT    NOT NULL,
+	bio         TEXT    NOT NULL DEFAULT '',
+	timezone    TEXT    NOT NULL DEFAULT 'America/New_York',
+	active      BOOLEAN NOT NULL DEFAULT TRUE,
+	created_at  TEXT    NOT NULL,
+	updated_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_svc_providers_active ON svc_providers (active, name);
+
+CREATE TABLE IF NOT EXISTS svc_weekly_rules (
+	id           TEXT    PRIMARY KEY,
+	provider_id  TEXT    NOT NULL REFERENCES svc_providers(id) ON DELETE CASCADE,
+	weekday      INTEGER NOT NULL,
+	start_minute INTEGER NOT NULL,
+	end_minute   INTEGER NOT NULL,
+	created_at   TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_svc_weekly_rules_provider ON svc_weekly_rules (provider_id, weekday);
+
+CREATE TABLE IF NOT EXISTS svc_date_overrides (
+	id            TEXT    PRIMARY KEY,
+	provider_id   TEXT    NOT NULL REFERENCES svc_providers(id) ON DELETE CASCADE,
+	override_date TEXT    NOT NULL,
+	available     BOOLEAN NOT NULL DEFAULT FALSE,
+	start_minute  INTEGER NOT NULL DEFAULT 0,
+	end_minute    INTEGER NOT NULL DEFAULT 0,
+	note          TEXT    NOT NULL DEFAULT '',
+	created_at    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_svc_date_overrides_provider_date ON svc_date_overrides (provider_id, override_date);
+
+CREATE TABLE IF NOT EXISTS svc_packages (
+	id            TEXT    PRIMARY KEY,
+	slug          TEXT    NOT NULL UNIQUE,
+	title         TEXT    NOT NULL,
+	description   TEXT    NOT NULL DEFAULT '',
+	service_id    TEXT    REFERENCES svc_services(id) ON DELETE SET NULL,
+	session_count INTEGER NOT NULL,
+	price_cents   BIGINT  NOT NULL,
+	currency      TEXT    NOT NULL DEFAULT 'USD',
+	validity_days INTEGER NOT NULL DEFAULT 365,
+	active        BOOLEAN NOT NULL DEFAULT TRUE,
+	created_at    TEXT    NOT NULL,
+	updated_at    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_svc_packages_active ON svc_packages (active, created_at);
+
+CREATE TABLE IF NOT EXISTS svc_customer_credits (
+	id                 TEXT    PRIMARY KEY,
+	owner_id           TEXT    NOT NULL REFERENCES auth_identities(id) ON DELETE CASCADE,
+	package_id         TEXT    NOT NULL REFERENCES svc_packages(id) ON DELETE RESTRICT,
+	service_id         TEXT    NOT NULL DEFAULT '',
+	total_sessions     INTEGER NOT NULL,
+	remaining_sessions INTEGER NOT NULL,
+	payment_intent_id  TEXT    NOT NULL DEFAULT '',
+	expires_at         TEXT,
+	created_at         TEXT    NOT NULL,
+	updated_at         TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_svc_customer_credits_owner ON svc_customer_credits (owner_id, remaining_sessions);
+
+CREATE TABLE IF NOT EXISTS svc_bookings (
+	id                     TEXT   PRIMARY KEY,
+	booking_number         TEXT   NOT NULL UNIQUE,
+	owner_id               TEXT   REFERENCES auth_identities(id) ON DELETE SET NULL,
+	customer_email         TEXT   NOT NULL,
+	customer_name          TEXT   NOT NULL DEFAULT '',
+	service_id             TEXT   NOT NULL REFERENCES svc_services(id) ON DELETE RESTRICT,
+	provider_id            TEXT   NOT NULL REFERENCES svc_providers(id) ON DELETE RESTRICT,
+	addon_ids_json         TEXT   NOT NULL DEFAULT '[]',
+	status                 TEXT   NOT NULL,
+	start_at               TEXT   NOT NULL,
+	end_at                 TEXT   NOT NULL,
+	timezone               TEXT   NOT NULL,
+	currency               TEXT   NOT NULL DEFAULT 'USD',
+	subtotal_cents         BIGINT NOT NULL,
+	deposit_cents          BIGINT NOT NULL DEFAULT 0,
+	paid_cents             BIGINT NOT NULL DEFAULT 0,
+	refund_cents           BIGINT NOT NULL DEFAULT 0,
+	cancellation_fee_cents BIGINT NOT NULL DEFAULT 0,
+	used_credit_id         TEXT   NOT NULL DEFAULT '',
+	hold_id                TEXT   NOT NULL DEFAULT '',
+	payment_provider       TEXT   NOT NULL DEFAULT '',
+	payment_intent_id      TEXT   NOT NULL DEFAULT '',
+	notes                  TEXT   NOT NULL DEFAULT '',
+	created_at             TEXT   NOT NULL,
+	updated_at             TEXT   NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_svc_bookings_owner_start ON svc_bookings (owner_id, start_at);
+CREATE INDEX IF NOT EXISTS idx_svc_bookings_provider_start ON svc_bookings (provider_id, start_at);
+CREATE INDEX IF NOT EXISTS idx_svc_bookings_status ON svc_bookings (status);
+CREATE INDEX IF NOT EXISTS idx_svc_bookings_intent ON svc_bookings (payment_intent_id);
+`,
+			},
+			DownSQL: migrate.SQL{
+				Shared: `
+DROP TABLE IF EXISTS svc_bookings;
+DROP TABLE IF EXISTS svc_customer_credits;
+DROP TABLE IF EXISTS svc_packages;
+DROP TABLE IF EXISTS svc_date_overrides;
+DROP TABLE IF EXISTS svc_weekly_rules;
+DROP TABLE IF EXISTS svc_providers;
+DROP TABLE IF EXISTS svc_addons;
+DROP TABLE IF EXISTS svc_services;
+`,
+			},
+		},
+	)
+}

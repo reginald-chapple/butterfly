@@ -1,0 +1,50 @@
+{{ define "staff_schedule_table" }}
+<div id="staff-schedule-table" class="bf-card">
+  {{ if .Data.Bookings }}
+    <table style="width: 100%; border-collapse: collapse;">
+      <thead>
+        <tr style="text-align: left; border-bottom: 1px solid var(--bf-border);">
+          <th style="padding: 0.5rem;">Booking</th>
+          <th style="padding: 0.5rem;">Time</th>
+          <th style="padding: 0.5rem;">Client</th>
+          <th style="padding: 0.5rem;">Service / Provider</th>
+          <th style="padding: 0.5rem;">Status</th>
+          <th style="padding: 0.5rem;">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{ range .Data.Bookings }}
+          <tr style="border-bottom: 1px solid var(--bf-border);">
+            <td style="padding: 0.5rem;"><a href="/bookings/{{ .ID }}">{{ .BookingNumber }}</a></td>
+            <td style="padding: 0.5rem;">{{ .LocalStart }}</td>
+            <td style="padding: 0.5rem;">{{ .CustomerName }}<br><span class="bf-muted">{{ .CustomerEmail }}</span></td>
+            <td style="padding: 0.5rem;">{{ .ServiceTitle }}<br><span class="bf-muted">{{ .ProviderName }}</span></td>
+            <td style="padding: 0.5rem;"><strong>{{ .Status }}</strong></td>
+            <td style="padding: 0.5rem;">
+              <div class="bf-row">
+                <form method="post" action="/staff/bookings/{{ .ID }}/status" hx-post="/staff/bookings/{{ .ID }}/status" hx-target="#staff-schedule-table" hx-swap="outerHTML">
+                  {{ csrfField $.CSRFToken }}
+                  <input type="hidden" name="status" value="checked_in">
+                  <button type="submit" class="bf-btn bf-btn-sm">Check in</button>
+                </form>
+                <form method="post" action="/staff/bookings/{{ .ID }}/status" hx-post="/staff/bookings/{{ .ID }}/status" hx-target="#staff-schedule-table" hx-swap="outerHTML">
+                  {{ csrfField $.CSRFToken }}
+                  <input type="hidden" name="status" value="completed">
+                  <button type="submit" class="bf-btn bf-btn-secondary bf-btn-sm">Complete</button>
+                </form>
+                <form method="post" action="/staff/bookings/{{ .ID }}/status" hx-post="/staff/bookings/{{ .ID }}/status" hx-target="#staff-schedule-table" hx-swap="outerHTML">
+                  {{ csrfField $.CSRFToken }}
+                  <input type="hidden" name="status" value="no_show">
+                  <button type="submit" class="bf-btn bf-btn-secondary bf-btn-sm">No-show</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+        {{ end }}
+      </tbody>
+    </table>
+  {{ else }}
+    <p class="bf-muted">No appointments scheduled for the selected filters.</p>
+  {{ end }}
+</div>
+{{ end }}

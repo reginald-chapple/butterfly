@@ -1,0 +1,40 @@
+{{ define "content" }}
+<div class="bf-container">
+  <div class="bf-row" style="margin-bottom: 1.25rem;">
+    <div>
+      <h1 style="margin: 0 0 0.25rem 0;">Book an Appointment</h1>
+      <p class="bf-muted" style="margin: 0;">Select a service, choose your preferred specialist, and reserve a live time slot.</p>
+    </div>
+    <form method="get" action="/" hx-get="/" hx-target="#service-grid" hx-swap="outerHTML" hx-trigger="input changed delay:250ms from:input, submit">
+      <input type="search" name="q" value="{{ .Data.Query }}" placeholder="Search services..." class="bf-input" style="min-width: 220px;">
+    </form>
+  </div>
+
+  {{ template "service_grid" . }}
+
+  {{ if .Data.Packages }}
+    <section style="margin-top: 2rem;">
+      <h2>Prepaid Session Packages</h2>
+      <div class="bf-stack">
+        {{ range .Data.Packages }}
+          <div class="bf-card bf-row">
+            <div>
+              <h3 style="margin: 0 0 0.25rem 0;">{{ .Title }}</h3>
+              <p class="bf-muted" style="margin: 0;">{{ .Description }} &middot; <strong>{{ .SessionCount }} sessions</strong> for <strong>{{ .PriceDisplay }}</strong></p>
+            </div>
+            {{ if $.Authenticated }}
+              <form method="post" action="/packages/{{ .Slug }}/purchase">
+                {{ csrfField $.CSRFToken }}
+                <input type="hidden" name="payment_token" value="tok_ok">
+                <button type="submit" class="bf-btn bf-btn-secondary">Buy Package</button>
+              </form>
+            {{ else }}
+              <a class="bf-btn bf-btn-secondary" href="/login?next=/">Sign in to Buy</a>
+            {{ end }}
+          </div>
+        {{ end }}
+      </div>
+    </section>
+  {{ end }}
+</div>
+{{ end }}

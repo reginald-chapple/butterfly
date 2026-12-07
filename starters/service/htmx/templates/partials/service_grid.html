@@ -1,0 +1,28 @@
+{{ define "service_grid" }}
+<div id="service-grid" class="bf-stack">
+  {{ if .Data.Services }}
+    {{ range .Data.Services }}
+      <article class="bf-card">
+        <div class="bf-row">
+          <div>
+            <h2 style="margin: 0 0 0.25rem 0;">
+              <a href="/services/{{ .Slug }}">{{ .Title }}</a>
+            </h2>
+            <p class="bf-muted" style="margin: 0 0 0.5rem 0;">{{ .Description }}</p>
+            <p class="bf-muted" style="margin: 0;">
+              <strong>{{ .DurationMinutes }} min</strong>
+              &middot; {{ .PriceDisplay }}
+              {{ if gt .DepositCents 0 }}&middot; Deposit {{ .DepositDisplay }}{{ end }}
+            </p>
+          </div>
+          <a class="bf-btn" href="/services/{{ .Slug }}">Pick a Time</a>
+        </div>
+      </article>
+    {{ end }}
+  {{ else }}
+    <div class="bf-card">
+      <p class="bf-muted">No services match "{{ .Data.Query }}".</p>
+    </div>
+  {{ end }}
+</div>
+{{ end }}

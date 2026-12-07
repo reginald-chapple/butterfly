@@ -1,0 +1,80 @@
+{{ define "book_form" }}
+<form id="book-form" method="post" action="/book" hx-post="/book" hx-target="#book-form" hx-swap="outerHTML" class="bf-card">
+  {{ csrfField .CSRFToken }}
+  <input type="hidden" name="service_slug" value="{{ .Data.Service.Slug }}">
+  <input type="hidden" name="provider_id" value="{{ .Data.Provider.ID }}">
+  <input type="hidden" name="start_at" value="{{ .Data.StartAt }}">
+  <input type="hidden" name="hold_id" value="{{ .Data.HoldID }}">
+  {{ range .Data.AddonIDs }}
+    <input type="hidden" name="addon_ids" value="{{ . }}">
+  {{ end }}
+
+  {{ if .Errors.Detail }}
+    <div class="bf-alert bf-alert-error">{{ .Errors.Detail }}</div>
+  {{ end }}
+
+  <div style="margin-bottom: 1rem;">
+    <h2 style="margin: 0 0 0.25rem 0;">{{ .Data.Service.Title }}</h2>
+    <p class="bf-muted" style="margin: 0;">
+      With <strong>{{ .Data.Provider.Name }}</strong> &middot; {{ .Data.LocalStart }} ({{ .Data.Provider.Timezone }})
+    </p>
+    {{ if .Data.HoldExpiresAt }}
+      <p class="bf-alert bf-alert-success" style="margin-top: 0.75rem;">
+        Slot reserved for checkout until <strong>{{ .Data.HoldExpiresAt }}</strong> (Hold {{ .Data.HoldID }}).
+      </p>
+    {{ end }}
+  </div>
+
+  <div class="bf-field">
+    <label for="customer_name">Your Name</label>
+    <input id="customer_name" name="customer_name" class="bf-input" value="{{ .Data.CustomerName }}" placeholder="Full name">
+  </div>
+
+  <div class="bf-field">
+    <label for="notes">Appointment Notes (optional)</label>
+    <textarea id="notes" name="notes" rows="2" class="bf-textarea">{{ .Data.Notes }}</textarea>
+  </div>
+
+  {{ if .Data.Credits }}
+    <div class="bf-field">
+      <label for="use_credit_id">Redeem Prepaid Package Credit (optional)</label>
+      <select id="use_credit_id" name="use_credit_id" class="bf-select">
+        <option value="">Pay by card</option>
+        {{ range .Data.Credits }}
+          {{ if gt .RemainingSessions 0 }}
+            <option value="{{ .ID }}" {{ if eq $.Data.UseCreditID .ID }}selected{{ end }}>
+              {{ .PackageTitle }} ({{ .RemainingSessions }} of {{ .TotalSessions }} sessions remaining)
+            </option>
+          {{ end }}
+        {{ end }}
+      </select>
+    </div>
+  {{ end }}
+
+  {{ if gt .Data.Service.DepositCents 0 }}
+    <div class="bf-field">
+      <label>
+        <input type="checkbox" name="pay_deposit_only" value="1" {{ if .Data.PayDepositOnly }}checked{{ end }}>
+        Pay deposit only today ({{ .Data.Service.DepositDisplay }} of {{ .Data.Service.PriceDisplay }})
+      </label>
+    </div>
+  {{ end }}
+
+  <div class="bf-field">
+    <label for="payment_token">Payment Method {{ if .Data.IsDevGateway }}(DevGateway Test Card){{ end }}</label>
+    {{ if .Data.IsDevGateway }}
+      <select id="payment_token" name="payment_token" class="bf-select">
+        <option value="tok_ok" {{ if eq .Data.PaymentToken "tok_ok" }}selected{{ end }}>Test Card — Approve (tok_ok)</option>
+        <option value="tok_decline" {{ if eq .Data.PaymentToken "tok_decline" }}selected{{ end }}>Test Card — Decline (tok_decline)</option>
+      </select>
+    {{ else }}
+      <input id="payment_token" name="payment_token" class="bf-input" value="{{ .Data.PaymentToken }}" placeholder="Payment method token">
+    {{ end }}
+    {{ if hasError .Errors "payment_token" }}
+      <span class="bf-field-error">{{ firstError .Errors "payment_token" }}</span>
+    {{ end }}
+  </div>
+
+  <button type="submit" class="bf-btn">Confirm Booking</button>
+</form>
+{{ end }}

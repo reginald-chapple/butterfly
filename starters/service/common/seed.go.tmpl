@@ -1,0 +1,333 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/spf13/cobra"
+
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/perm"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/cli"
+)
+
+const (
+	seedClientEmail    = "client@example.com"
+	seedClientPassword = "butterfly-client-pass"
+	seedStaffEmail     = "staff@example.com"
+	seedStaffPassword  = "butterfly-staff-pass"
+	seedAdminEmail     = "admin@example.com"
+	seedAdminPassword  = "butterfly-admin-pass"
+	seedPackageSlug    = "five-session-pass"
+)
+
+// RegisterCommands adds the idempotent `seed` CLI command creating the demo
+// customer, demo staff (holding booking.manage), demo admin, sample services
+// with add-ons, 2 providers with weekly availability, and a 5-session package.
+func (s *ServiceApp) RegisterCommands(root *cobra.Command, rt *cli.Runtime) error {
+	seedCmd := &cobra.Command{
+		Use:   "seed",
+		Short: "Seed demo accounts (customer, staff, admin), services, providers, availability, and 5-session package (idempotent)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			e, cleanup, err := rt.StartAndDefer(cmd.Context(), cli.BuildOptions{
+				Listen:        false,
+				SkipChecks:    true,
+				EnableDB:      true,
+				LogWriter:     cmd.ErrOrStderr(),
+				FlagOverrides: map[string]any{"tasks.run_workers": false},
+			})
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+
+			flows, ok := app.Resolve[*flow.Service](e)
+			if !ok {
+				return fmt.Errorf("auth flow service not available")
+			}
+			ids, ok := app.Resolve[*identity.Store](e)
+			if !ok {
+				return fmt.Errorf("identity store not available")
+			}
+			perms, ok := app.Resolve[*perm.Service](e)
+			if !ok {
+				return fmt.Errorf("perm service not available")
+			}
+
+			if err := s.SeedDemoData(cmd.Context(), flows, ids, perms); err != nil {
+				return err
+			}
+
+			_, err = fmt.Fprintf(
+				cmd.OutOrStdout(),
+				"Seed complete.\nCustomer login: %s / %s\nStaff login:    %s / %s (permission: %s)\nAdmin login:    %s / %s\nPackage:        %s (5 sessions)\n",
+				seedClientEmail, seedClientPassword,
+				seedStaffEmail, seedStaffPassword, permBookingManage,
+				seedAdminEmail, seedAdminPassword,
+				seedPackageSlug,
+			)
+			return err
+		},
+	}
+
+	root.AddCommand(seedCmd)
+	return nil
+}
+
+// SeedDemoData idempotently creates demo accounts (customer, staff with
+// booking.manage, admin), sample services + add-ons, 2 providers with weekly
+// availability rules, and a 5-session prepaid package.
+func (s *ServiceApp) SeedDemoData(
+	ctx context.Context,
+	flows *flow.Service,
+	ids *identity.Store,
+	perms *perm.Service,
+) error {
+	var staffIdentityID string
+
+	if flows != nil && ids != nil {
+		if _, err := flows.Register(
+			ctx,
+			seedClientEmail,
+			seedClientPassword,
+			map[string]any{"name": "Demo Client"},
+			false,
+			session.IssueOptions{},
+		); err != nil && !errors.Is(err, identity.ErrDuplicateIdentifier) {
+			return fmt.Errorf("seeding demo customer: %w", err)
+		}
+
+		if res, err := flows.Register(
+			ctx,
+			seedStaffEmail,
+			seedStaffPassword,
+			map[string]any{"name": "Maya Chen (Staff)"},
+			false,
+			session.IssueOptions{},
+		); err != nil && !errors.Is(err, identity.ErrDuplicateIdentifier) {
+			return fmt.Errorf("seeding demo staff: %w", err)
+		} else if res != nil && res.Identity != nil {
+			staffIdentityID = res.Identity.ID
+		}
+
+		if staffIdentityID == "" {
+			if existing, err := ids.GetByEmail(ctx, seedStaffEmail); err == nil && existing != nil {
+				staffIdentityID = existing.ID
+			}
+		}
+		if staffIdentityID != "" {
+			if err := ids.SetSuperuser(ctx, staffIdentityID, false, true); err != nil {
+				return fmt.Errorf("marking demo staff account: %w", err)
+			}
+			if perms != nil {
+				if _, err := perms.CreateRole(ctx, staffRoleName, "Service staff with schedule management access"); err != nil && !errors.Is(err, perm.ErrDuplicateRoleName) {
+					return fmt.Errorf("creating staff role: %w", err)
+				}
+				if err := perms.GrantPermissionToRole(ctx, staffRoleName, permBookingManage); err != nil {
+					return fmt.Errorf("granting %s to staff role: %w", permBookingManage, err)
+				}
+				if err := perms.AssignRole(ctx, staffIdentityID, staffRoleName); err != nil {
+					return fmt.Errorf("assigning staff role: %w", err)
+				}
+			}
+		}
+
+		if _, err := flows.CreateSuperuser(ctx, seedAdminEmail, seedAdminPassword, "Studio Admin"); err != nil && !errors.Is(err, identity.ErrDuplicateIdentifier) {
+			return fmt.Errorf("seeding demo admin: %w", err)
+		}
+	}
+
+	type seedAddon struct {
+		slug         string
+		title        string
+		extraMinutes int
+		priceCents   int64
+	}
+	type seedService struct {
+		slug         string
+		title        string
+		description  string
+		durationMin  int
+		bufBeforeMin int
+		bufAfterMin  int
+		priceCents   int64
+		depositCents int64
+		addons       []seedAddon
+	}
+
+	services := []seedService{
+		{
+			slug:         "signature-haircut",
+			title:        "Signature Haircut & Style",
+			description:  "Tailored consultation, wash, precision cut, and finished blow-dry.",
+			durationMin:  45,
+			bufBeforeMin: 0,
+			bufAfterMin:  15,
+			priceCents:   6500,
+			depositCents: 2000,
+			addons: []seedAddon{
+				{slug: "scalp-massage-addon", title: "Aromatherapy Scalp Massage", extraMinutes: 15, priceCents: 1800},
+				{slug: "deep-conditioning-addon", title: "Botanical Deep Conditioning", extraMinutes: 15, priceCents: 2200},
+			},
+		},
+		{
+			slug:         "deep-tissue-massage",
+			title:        "Deep Tissue Massage",
+			description:  "Focused therapeutic bodywork targeting chronic tension and muscle recovery.",
+			durationMin:  60,
+			bufBeforeMin: 5,
+			bufAfterMin:  10,
+			priceCents:   11000,
+			depositCents: 3500,
+			addons: []seedAddon{
+				{slug: "hot-stone-addon", title: "Hot Stone Enhancement", extraMinutes: 15, priceCents: 2500},
+			},
+		},
+		{
+			slug:         "express-consultation",
+			title:        "Express 1-on-1 Consultation",
+			description:  "Focused 30-minute session for quick assessments, touch-ups, or care plans.",
+			durationMin:  30,
+			bufBeforeMin: 0,
+			bufAfterMin:  10,
+			priceCents:   4500,
+			depositCents: 0,
+		},
+	}
+
+	nowStr := s.now().Format(svcTimeFormat)
+	for _, svc := range services {
+		var svcID string
+		err := s.db.QueryRowContext(ctx, `SELECT id FROM svc_services WHERE slug = ?`, svc.slug).Scan(&svcID)
+		if errors.Is(err, sql.ErrNoRows) {
+			svcID = "svc_" + uuid.NewString()
+			if _, execErr := s.db.ExecContext(ctx, `
+INSERT INTO svc_services (
+	id, slug, title, description, duration_minutes, buffer_before_minutes,
+	buffer_after_minutes, price_cents, deposit_cents, currency, active, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				svcID, svc.slug, svc.title, svc.description, svc.durationMin,
+				svc.bufBeforeMin, svc.bufAfterMin, svc.priceCents, svc.depositCents,
+				defaultCurrency, true, nowStr, nowStr,
+			); execErr != nil {
+				return fmt.Errorf("seeding service %s: %w", svc.slug, execErr)
+			}
+		} else if err != nil {
+			return fmt.Errorf("checking service %s: %w", svc.slug, err)
+		}
+
+		for _, a := range svc.addons {
+			var existingAddon string
+			aErr := s.db.QueryRowContext(ctx, `SELECT id FROM svc_addons WHERE slug = ?`, a.slug).Scan(&existingAddon)
+			if errors.Is(aErr, sql.ErrNoRows) {
+				if _, execErr := s.db.ExecContext(ctx, `
+INSERT INTO svc_addons (
+	id, service_id, slug, title, extra_minutes, price_cents, currency, active, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					"adn_"+uuid.NewString(), svcID, a.slug, a.title, a.extraMinutes, a.priceCents, defaultCurrency, true, nowStr, nowStr,
+				); execErr != nil {
+					return fmt.Errorf("seeding addon %s: %w", a.slug, execErr)
+				}
+			} else if aErr != nil {
+				return fmt.Errorf("checking addon %s: %w", a.slug, aErr)
+			}
+		}
+	}
+
+	type seedProvider struct {
+		slug       string
+		name       string
+		bio        string
+		timezone   string
+		identityID string
+		weekdays   []time.Weekday
+		startMin   int
+		endMin     int
+	}
+
+	providers := []seedProvider{
+		{
+			slug:       "maya-chen",
+			name:       "Maya Chen",
+			bio:        "Lead specialist with 10+ years of experience in precision cuts and wellness care.",
+			timezone:   "America/New_York",
+			identityID: staffIdentityID,
+			weekdays:   []time.Weekday{time.Monday, time.Tuesday, time.Wednesday, time.Thursday, time.Friday, time.Saturday},
+			startMin:   9 * 60,  // 09:00
+			endMin:     17 * 60, // 17:00
+		},
+		{
+			slug:     "jordan-brooks",
+			name:     "Jordan Brooks",
+			bio:      "Certified therapeutic specialist focusing on mobility and restorative sessions.",
+			timezone: "America/Los_Angeles",
+			weekdays: []time.Weekday{time.Monday, time.Tuesday, time.Wednesday, time.Thursday, time.Friday, time.Saturday},
+			startMin: 10 * 60, // 10:00
+			endMin:   18 * 60, // 18:00
+		},
+	}
+
+	for _, p := range providers {
+		var provID string
+		err := s.db.QueryRowContext(ctx, `SELECT id FROM svc_providers WHERE slug = ?`, p.slug).Scan(&provID)
+		if errors.Is(err, sql.ErrNoRows) {
+			provID = "prov_" + uuid.NewString()
+			var idArg any
+			if p.identityID != "" {
+				idArg = p.identityID
+			}
+			if _, execErr := s.db.ExecContext(ctx, `
+INSERT INTO svc_providers (id, identity_id, slug, name, bio, timezone, active, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				provID, idArg, p.slug, p.name, p.bio, p.timezone, true, nowStr, nowStr,
+			); execErr != nil {
+				return fmt.Errorf("seeding provider %s: %w", p.slug, execErr)
+			}
+
+			for _, wd := range p.weekdays {
+				if _, ruleErr := s.db.ExecContext(ctx, `
+INSERT INTO svc_weekly_rules (id, provider_id, weekday, start_minute, end_minute, created_at)
+VALUES (?, ?, ?, ?, ?, ?)`,
+					"wrl_"+uuid.NewString(), provID, int(wd), p.startMin, p.endMin, nowStr,
+				); ruleErr != nil {
+					return fmt.Errorf("seeding weekly rule for %s: %w", p.slug, ruleErr)
+				}
+			}
+		} else if err != nil {
+			return fmt.Errorf("checking provider %s: %w", p.slug, err)
+		}
+	}
+
+	// Idempotently seed 5-session prepaid package (universal across services).
+	var existingPkg string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM svc_packages WHERE slug = ?`, seedPackageSlug).Scan(&existingPkg)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, execErr := s.db.ExecContext(ctx, `
+INSERT INTO svc_packages (
+	id, slug, title, description, service_id, session_count, price_cents, currency, validity_days, active, created_at, updated_at
+) VALUES (?, ?, ?, ?, NULL, 5, 27500, ?, 365, ?, ?, ?)`,
+			"pkg_"+uuid.NewString(),
+			seedPackageSlug,
+			"5-Session Wellness Pass",
+			"Prepay for 5 appointments at a bundled rate—redeemable on any active service.",
+			defaultCurrency,
+			true,
+			nowStr,
+			nowStr,
+		); execErr != nil {
+			return fmt.Errorf("seeding package %s: %w", seedPackageSlug, execErr)
+		}
+	} else if err != nil {
+		return fmt.Errorf("checking package %s: %w", seedPackageSlug, err)
+	}
+
+	return nil
+}

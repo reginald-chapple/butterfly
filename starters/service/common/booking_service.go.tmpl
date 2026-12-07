@@ -1,0 +1,2148 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"[[ .ButterflyModule ]]/admin"
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/perm"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/checks"
+	"[[ .ButterflyModule ]]/cli"
+	"[[ .ButterflyModule ]]/commerce/holds"
+	"[[ .ButterflyModule ]]/commerce/money"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/commerce/scheduling"
+	"[[ .ButterflyModule ]]/db"
+	"[[ .ButterflyModule ]]/db/migrate"
+	"[[ .ButterflyModule ]]/mail"
+	"[[ .ButterflyModule ]]/tasks"
+)
+
+const (
+	svcTimeFormat         = "2006-01-02T15:04:05.000000000Z"
+	defaultCurrency       = "USD"
+	defaultSlotHoldTTL    = 10 * time.Minute
+	defaultSlotStep       = 30 * time.Minute
+	defaultMinLeadTime    = 30 * time.Minute
+	bookingReminderTask   = "service.booking.reminder"
+	permBookingManage     = "booking.manage"
+	staffRoleName         = "staff"
+	reminderLeadDuration  = 24 * time.Hour
+	defaultLateFeeBps     = int64(5000) // 50% late cancellation fee
+	defaultFreeCancel     = 24 * time.Hour
+	defaultRescheduleMin  = 12 * time.Hour
+	defaultMaxSlotWindow  = 14 * 24 * time.Hour
+)
+
+// Booking lifecycle statuses.
+const (
+	BookingStatusPending   = "pending"
+	BookingStatusConfirmed = "confirmed"
+	BookingStatusCheckedIn = "checked_in"
+	BookingStatusCompleted = "completed"
+	BookingStatusNoShow    = "no_show"
+	BookingStatusCanceled  = "canceled"
+)
+
+// Service represents a bookable appointment service with buffers and pricing.
+type Service struct {
+	ID                  string    `json:"id"`
+	Slug                string    `json:"slug"`
+	Title               string    `json:"title"`
+	Description         string    `json:"description"`
+	DurationMinutes     int       `json:"duration_minutes"`
+	BufferBeforeMinutes int       `json:"buffer_before_minutes"`
+	BufferAfterMinutes  int       `json:"buffer_after_minutes"`
+	PriceCents          int64     `json:"price_cents"`
+	PriceDisplay        string    `json:"price_display"`
+	DepositCents        int64     `json:"deposit_cents"`
+	DepositDisplay      string    `json:"deposit_display"`
+	Currency            string    `json:"currency"`
+	Active              bool      `json:"active"`
+	Addons              []Addon   `json:"addons,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// Addon represents an optional add-on attached to a Service.
+type Addon struct {
+	ID           string    `json:"id"`
+	ServiceID    string    `json:"service_id"`
+	Slug         string    `json:"slug"`
+	Title        string    `json:"title"`
+	ExtraMinutes int       `json:"extra_minutes"`
+	PriceCents   int64     `json:"price_cents"`
+	PriceDisplay string    `json:"price_display"`
+	Currency     string    `json:"currency"`
+	Active       bool      `json:"active"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// Provider represents a staff member with an IANA timezone and weekly schedule.
+type Provider struct {
+	ID          string                    `json:"id"`
+	IdentityID  string                    `json:"identity_id,omitempty"`
+	Slug        string                    `json:"slug"`
+	Name        string                    `json:"name"`
+	Bio         string                    `json:"bio"`
+	Timezone    string                    `json:"timezone"`
+	Active      bool                      `json:"active"`
+	WeeklyRules []scheduling.WeeklyRule   `json:"weekly_rules,omitempty"`
+	Overrides   []ProviderDateOverride    `json:"overrides,omitempty"`
+	CreatedAt   time.Time                 `json:"created_at"`
+	UpdatedAt   time.Time                 `json:"updated_at"`
+}
+
+// ProviderDateOverride persists a date-specific availability override or blackout.
+type ProviderDateOverride struct {
+	ID          string `json:"id"`
+	ProviderID  string `json:"provider_id"`
+	Date        string `json:"date"`
+	Available   bool   `json:"available"`
+	StartMinute int    `json:"start_minute"`
+	EndMinute   int    `json:"end_minute"`
+	Note        string `json:"note,omitempty"`
+}
+
+// Package represents a prepaid multi-session bundle.
+type Package struct {
+	ID           string    `json:"id"`
+	Slug         string    `json:"slug"`
+	Title        string    `json:"title"`
+	Description  string    `json:"description"`
+	ServiceID    string    `json:"service_id,omitempty"`
+	SessionCount int       `json:"session_count"`
+	PriceCents   int64     `json:"price_cents"`
+	PriceDisplay string    `json:"price_display"`
+	Currency     string    `json:"currency"`
+	ValidityDays int       `json:"validity_days"`
+	Active       bool      `json:"active"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// CustomerCredit represents a customer's remaining prepaid package sessions.
+type CustomerCredit struct {
+	ID                string     `json:"id"`
+	OwnerID           string     `json:"owner_id"`
+	PackageID         string     `json:"package_id"`
+	PackageTitle      string     `json:"package_title,omitempty"`
+	ServiceID         string     `json:"service_id,omitempty"`
+	TotalSessions     int        `json:"total_sessions"`
+	RemainingSessions int        `json:"remaining_sessions"`
+	PaymentIntentID   string     `json:"payment_intent_id,omitempty"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+// Booking represents a scheduled appointment with pricing, hold, and payment metadata.
+type Booking struct {
+	ID                   string    `json:"id"`
+	BookingNumber        string    `json:"booking_number"`
+	OwnerID              string    `json:"owner_id,omitempty"`
+	CustomerEmail        string    `json:"customer_email"`
+	CustomerName         string    `json:"customer_name"`
+	ServiceID            string    `json:"service_id"`
+	ServiceTitle         string    `json:"service_title,omitempty"`
+	ServiceSlug          string    `json:"service_slug,omitempty"`
+	ProviderID           string    `json:"provider_id"`
+	ProviderName         string    `json:"provider_name,omitempty"`
+	AddonIDs             []string  `json:"addon_ids,omitempty"`
+	Status               string    `json:"status"`
+	StartAt              time.Time `json:"start_at"`
+	EndAt                time.Time `json:"end_at"`
+	LocalStart           string    `json:"local_start"`
+	LocalEnd             string    `json:"local_end"`
+	Timezone             string    `json:"timezone"`
+	Currency             string    `json:"currency"`
+	SubtotalCents        int64     `json:"subtotal_cents"`
+	SubtotalDisplay      string    `json:"subtotal_display"`
+	DepositCents         int64     `json:"deposit_cents"`
+	DepositDisplay       string    `json:"deposit_display"`
+	PaidCents            int64     `json:"paid_cents"`
+	PaidDisplay          string    `json:"paid_display"`
+	RefundCents          int64     `json:"refund_cents"`
+	RefundDisplay        string    `json:"refund_display"`
+	CancellationFeeCents int64     `json:"cancellation_fee_cents"`
+	CancellationFeeDisp  string    `json:"cancellation_fee_display"`
+	UsedCreditID         string    `json:"used_credit_id,omitempty"`
+	HoldID               string    `json:"hold_id,omitempty"`
+	PaymentProvider      string    `json:"payment_provider,omitempty"`
+	PaymentIntentID      string    `json:"payment_intent_id,omitempty"`
+	Notes                string    `json:"notes,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
+}
+
+// SlotHold represents a short-lived checkout reservation on a provider's slot.
+type SlotHold struct {
+	HoldID          string    `json:"hold_id"`
+	ServiceID       string    `json:"service_id"`
+	ServiceTitle    string    `json:"service_title"`
+	ProviderID      string    `json:"provider_id"`
+	ProviderName    string    `json:"provider_name"`
+	StartAt         time.Time `json:"start_at"`
+	EndAt           time.Time `json:"end_at"`
+	LocalStart      string    `json:"local_start"`
+	Timezone        string    `json:"timezone"`
+	SubtotalCents   int64     `json:"subtotal_cents"`
+	SubtotalDisplay string    `json:"subtotal_display"`
+	DepositCents    int64     `json:"deposit_cents"`
+	DepositDisplay  string    `json:"deposit_display"`
+	ExpiresAt       time.Time `json:"expires_at"`
+}
+
+// SlotQueryInput configures live slot lookup.
+type SlotQueryInput struct {
+	ServiceSlug string
+	ServiceID   string
+	ProviderID  string
+	AddonIDs    []string
+	From        time.Time
+	To          time.Time
+}
+
+// CreateBookingInput captures the strict customer booking payload.
+// All monetary amounts are computed strictly server-side from catalog rows.
+type CreateBookingInput struct {
+	ServiceSlug    string   `json:"service_slug,omitempty"`
+	ServiceID      string   `json:"service_id,omitempty"`
+	ProviderID     string   `json:"provider_id" validate:"required"`
+	StartAt        string   `json:"start_at" validate:"required"`
+	AddonIDs       []string `json:"addon_ids,omitempty"`
+	HoldID         string   `json:"hold_id,omitempty"`
+	PayDepositOnly bool     `json:"pay_deposit_only,omitempty"`
+	UseCreditID    string   `json:"use_credit_id,omitempty"`
+	PaymentToken   string   `json:"payment_token,omitempty"`
+	CustomerName   string   `json:"customer_name,omitempty" validate:"max=120"`
+	Notes          string   `json:"notes,omitempty" validate:"max=1000"`
+}
+
+// CreateBookingResult wraps a created Booking and optional payment client secret.
+type CreateBookingResult struct {
+	Booking      Booking `json:"booking"`
+	ClientSecret string  `json:"client_secret,omitempty"`
+}
+
+// RescheduleBookingInput moves an existing booking to a new slot.
+type RescheduleBookingInput struct {
+	ProviderID string `json:"provider_id,omitempty"`
+	StartAt    string `json:"start_at" validate:"required"`
+}
+
+// CancelBookingResult reports the canceled booking and exact fee/refund quote.
+type CancelBookingResult struct {
+	Booking              Booking `json:"booking"`
+	IsLate               bool    `json:"is_late"`
+	CancellationFeeCents int64   `json:"cancellation_fee_cents"`
+	RefundCents          int64   `json:"refund_cents"`
+	CreditRestored       bool    `json:"credit_restored"`
+}
+
+// StaffBookingsFilter narrows GET /api/v1/staff/bookings queries.
+type StaffBookingsFilter struct {
+	ProviderID string
+	Status     string
+	Date       string // optional YYYY-MM-DD in UTC or provider zone
+}
+
+// BookingReminderPayload is the JSON payload for service.booking.reminder tasks.
+type BookingReminderPayload struct {
+	BookingID string `json:"booking_id"`
+}
+
+// ServiceOption customizes ServiceApp construction (primarily for tests).
+type ServiceOption func(*ServiceApp)
+
+// WithGateway overrides the payment gateway instead of reading environment vars.
+func WithGateway(gw payments.Gateway) ServiceOption {
+	return func(s *ServiceApp) { s.gateway = gw }
+}
+
+// WithCancellationPolicy overrides the default cancellation and reschedule policy.
+func WithCancellationPolicy(p scheduling.CancellationPolicy) ServiceOption {
+	return func(s *ServiceApp) { s.cancelPolicy = p }
+}
+
+// WithClock injects a custom clock for deterministic scheduling & policy tests.
+func WithClock(fn func() time.Time) ServiceOption {
+	return func(s *ServiceApp) {
+		if fn != nil {
+			s.clock = fn
+		}
+	}
+}
+
+// ServiceApp is a self-contained Butterfly Level 2 commerce module owning the
+// service-booking domain, DST-safe slot lookup, atomic checkout slot holds,
+// concurrent double-booking exclusion, prepaid session credits, staff RBAC,
+// automated reminder tasks, headless JSON API, admin resources, and CLI seed.
+type ServiceApp struct {
+	db         *db.DB
+	tasksMgr   *tasks.Manager
+	mailer     *mail.Mailer
+	flows      *flow.Service
+	sessions   *session.Manager
+	identities *identity.Store
+	perms      *perm.Service
+
+	gateway      payments.Gateway
+	eventStore   *payments.EventStore
+	holdsMgr     *holds.Manager
+	schedStore   *scheduling.Store
+	cancelPolicy scheduling.CancellationPolicy
+	holdTTL      time.Duration
+	slotStep     time.Duration
+	minLeadTime  time.Duration
+
+	clockMu sync.RWMutex
+	clock   func() time.Time
+}
+
+var (
+	_ app.App              = (*ServiceApp)(nil)
+	_ app.Initializer      = (*ServiceApp)(nil)
+	_ migrate.Registrar    = (*ServiceApp)(nil)
+	_ api.RouteRegistrar   = (*ServiceApp)(nil)
+	_ tasks.Registrar      = (*ServiceApp)(nil)
+	_ admin.Registrar      = (*ServiceApp)(nil)
+	_ checks.Registrar     = (*ServiceApp)(nil)
+	_ cli.CommandRegistrar = (*ServiceApp)(nil)
+)
+
+// NewServiceApp constructs a ServiceApp with sensible booking defaults.
+func NewServiceApp(opts ...ServiceOption) *ServiceApp {
+	s := &ServiceApp{
+		cancelPolicy: scheduling.CancellationPolicy{
+			FreeCancelBefore:      defaultFreeCancel,
+			LateFeeBps:            defaultLateFeeBps,
+			AllowRescheduleBefore: defaultRescheduleMin,
+		},
+		holdTTL:     defaultSlotHoldTTL,
+		slotStep:    defaultSlotStep,
+		minLeadTime: defaultMinLeadTime,
+		clock:       func() time.Time { return time.Now().UTC() },
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// Name returns the unique Butterfly app name.
+func (s *ServiceApp) Name() string { return "service" }
+
+// Gateway returns the wired payment gateway.
+func (s *ServiceApp) Gateway() payments.Gateway { return s.gateway }
+
+// Holds returns the wired *holds.Manager.
+func (s *ServiceApp) Holds() *holds.Manager { return s.holdsMgr }
+
+// SchedulingStore returns the wired *scheduling.Store.
+func (s *ServiceApp) SchedulingStore() *scheduling.Store { return s.schedStore }
+
+// SetNowFunc overrides the clock (useful in tests).
+func (s *ServiceApp) SetNowFunc(fn func() time.Time) {
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
+	if fn == nil {
+		s.clock = func() time.Time { return time.Now().UTC() }
+		return
+	}
+	s.clock = fn
+}
+
+func (s *ServiceApp) now() time.Time {
+	s.clockMu.RLock()
+	fn := s.clock
+	s.clockMu.RUnlock()
+	return fn().UTC()
+}
+
+// Init resolves Butterfly core services and initializes commerce primitives.
+func (s *ServiceApp) Init(_ context.Context, e *app.Engine) error {
+	database, ok := app.Resolve[*db.DB](e)
+	if !ok {
+		return fmt.Errorf("service app requires *db.DB")
+	}
+	s.db = database
+
+	if mgr, ok := app.Resolve[*tasks.Manager](e); ok {
+		s.tasksMgr = mgr
+	}
+	if m, ok := app.Resolve[*mail.Mailer](e); ok {
+		s.mailer = m
+	}
+	if fs, ok := app.Resolve[*flow.Service](e); ok {
+		s.flows = fs
+	}
+	if sm, ok := app.Resolve[*session.Manager](e); ok {
+		s.sessions = sm
+	}
+	if ids, ok := app.Resolve[*identity.Store](e); ok {
+		s.identities = ids
+	}
+	if ps, ok := app.Resolve[*perm.Service](e); ok {
+		s.perms = ps
+	}
+
+	if s.gateway == nil {
+		gw, err := buildPaymentGatewayFromEnv()
+		if err != nil {
+			return fmt.Errorf("service: initializing payment gateway: %w", err)
+		}
+		s.gateway = gw
+	}
+
+	evStore, err := payments.NewEventStore(database)
+	if err != nil {
+		return fmt.Errorf("service: initializing payment event store: %w", err)
+	}
+	s.eventStore = evStore
+
+	holdsMgr, err := holds.NewManager(database, holds.WithTaskManager(s.tasksMgr), holds.WithClock(s.now))
+	if err != nil {
+		return fmt.Errorf("service: initializing holds manager: %w", err)
+	}
+	s.holdsMgr = holdsMgr
+
+	schedStore, err := scheduling.NewStore(database, scheduling.WithClock(s.now))
+	if err != nil {
+		return fmt.Errorf("service: initializing scheduling store: %w", err)
+	}
+	s.schedStore = schedStore
+
+	return nil
+}
+
+func (s *ServiceApp) reminderTaskDefinition() tasks.Definition[BookingReminderPayload] {
+	return tasks.Define(
+		bookingReminderTask,
+		func(ctx context.Context, payload BookingReminderPayload) error {
+			return s.sendBookingReminder(ctx, payload.BookingID)
+		},
+	)
+}
+
+// RegisterTasks registers commerce/holds expiration and appointment reminder tasks.
+func (s *ServiceApp) RegisterTasks(m *tasks.Manager) error {
+	s.tasksMgr = m
+	if s.holdsMgr != nil {
+		if err := s.holdsMgr.RegisterTasks(m); err != nil {
+			return err
+		}
+	}
+	return tasks.Register(m, s.reminderTaskDefinition())
+}
+
+// RegisterChecks registers the deploy-only commerce.E001 check blocking
+// DevGateway in production deployments.
+func (s *ServiceApp) RegisterChecks(r *checks.Registry) error {
+	return r.Register(payments.DevCheck(s.gateway))
+}
+
+// -----------------------------------------------------------------------------
+// Catalog: Services, Add-ons, Providers, Packages
+// -----------------------------------------------------------------------------
+
+// ListServices returns active services (optionally filtered by query) with add-ons.
+func (s *ServiceApp) ListServices(ctx context.Context, search string) ([]Service, error) {
+	query := `SELECT id, slug, title, description, duration_minutes, buffer_before_minutes,
+	buffer_after_minutes, price_cents, deposit_cents, currency, active, created_at, updated_at
+FROM svc_services WHERE active = ?`
+	args := []any{true}
+	if q := strings.TrimSpace(search); q != "" {
+		like := "%" + escapeSQLiteLike(strings.ToLower(q)) + "%"
+		query += ` AND (LOWER(title) LIKE ? ESCAPE '\' OR LOWER(description) LIKE ? ESCAPE '\' OR LOWER(slug) LIKE ? ESCAPE '\')`
+		args = append(args, like, like, like)
+	}
+	query += ` ORDER BY created_at ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing services: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	items := []Service{}
+	for rows.Next() {
+		svc, scanErr := scanService(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		items = append(items, svc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range items {
+		addons, err := s.listAddonsForService(ctx, items[i].ID, true)
+		if err != nil {
+			return nil, err
+		}
+		items[i].Addons = addons
+	}
+	return items, nil
+}
+
+// GetServiceBySlug returns a single active service with its active add-ons.
+func (s *ServiceApp) GetServiceBySlug(ctx context.Context, slug string) (Service, error) {
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		return Service{}, api.NotFound("service not found")
+	}
+	row := s.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, duration_minutes, buffer_before_minutes,
+	buffer_after_minutes, price_cents, deposit_cents, currency, active, created_at, updated_at
+FROM svc_services WHERE slug = ? AND active = ?`, slug, true)
+	svc, err := scanService(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Service{}, api.NotFound("service not found")
+		}
+		return Service{}, fmt.Errorf("loading service %q: %w", slug, err)
+	}
+	addons, err := s.listAddonsForService(ctx, svc.ID, true)
+	if err != nil {
+		return Service{}, err
+	}
+	svc.Addons = addons
+	return svc, nil
+}
+
+func (s *ServiceApp) getServiceByID(ctx context.Context, id string) (Service, error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, duration_minutes, buffer_before_minutes,
+	buffer_after_minutes, price_cents, deposit_cents, currency, active, created_at, updated_at
+FROM svc_services WHERE id = ?`, strings.TrimSpace(id))
+	svc, err := scanService(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Service{}, api.NotFound("service not found")
+		}
+		return Service{}, fmt.Errorf("loading service %q: %w", id, err)
+	}
+	addons, err := s.listAddonsForService(ctx, svc.ID, true)
+	if err != nil {
+		return Service{}, err
+	}
+	svc.Addons = addons
+	return svc, nil
+}
+
+func (s *ServiceApp) listAddonsForService(ctx context.Context, serviceID string, activeOnly bool) ([]Addon, error) {
+	q := `SELECT id, service_id, slug, title, extra_minutes, price_cents, currency, active, created_at, updated_at
+FROM svc_addons WHERE service_id = ?`
+	args := []any{serviceID}
+	if activeOnly {
+		q += ` AND active = ?`
+		args = append(args, true)
+	}
+	q += ` ORDER BY price_cents ASC, title ASC`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing addons: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []Addon{}
+	for rows.Next() {
+		var a Addon
+		var cRaw, uRaw string
+		if scanErr := rows.Scan(
+			&a.ID, &a.ServiceID, &a.Slug, &a.Title, &a.ExtraMinutes,
+			&a.PriceCents, &a.Currency, &a.Active, &cRaw, &uRaw,
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		a.PriceDisplay = formatMoneyMinor(a.PriceCents, a.Currency)
+		a.CreatedAt, _ = time.Parse(svcTimeFormat, cRaw)
+		a.UpdatedAt, _ = time.Parse(svcTimeFormat, uRaw)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ListProviders returns all active staff providers with their weekly rules.
+func (s *ServiceApp) ListProviders(ctx context.Context) ([]Provider, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, identity_id, slug, name, bio, timezone, active, created_at, updated_at
+FROM svc_providers WHERE active = ? ORDER BY name ASC`, true)
+	if err != nil {
+		return nil, fmt.Errorf("listing providers: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	items := []Provider{}
+	for rows.Next() {
+		p, scanErr := scanProvider(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		items = append(items, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range items {
+		if err := s.hydrateProvider(ctx, &items[i]); err != nil {
+			return nil, err
+		}
+	}
+	return items, nil
+}
+
+// GetProvider returns a provider by ID or slug with weekly rules and overrides.
+func (s *ServiceApp) GetProvider(ctx context.Context, idOrSlug string) (Provider, error) {
+	key := strings.TrimSpace(idOrSlug)
+	if key == "" {
+		return Provider{}, api.NotFound("provider not found")
+	}
+	row := s.db.QueryRowContext(ctx, `
+SELECT id, identity_id, slug, name, bio, timezone, active, created_at, updated_at
+FROM svc_providers WHERE id = ? OR slug = ? LIMIT 1`, key, key)
+	p, err := scanProvider(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Provider{}, api.NotFound("provider not found")
+		}
+		return Provider{}, fmt.Errorf("loading provider %q: %w", key, err)
+	}
+	if err := s.hydrateProvider(ctx, &p); err != nil {
+		return Provider{}, err
+	}
+	return p, nil
+}
+
+func (s *ServiceApp) hydrateProvider(ctx context.Context, p *Provider) error {
+	rules, err := s.listWeeklyRules(ctx, p.ID)
+	if err != nil {
+		return err
+	}
+	overrides, err := s.listDateOverrides(ctx, p.ID)
+	if err != nil {
+		return err
+	}
+	p.WeeklyRules = rules
+	p.Overrides = overrides
+	return nil
+}
+
+func (s *ServiceApp) listWeeklyRules(ctx context.Context, providerID string) ([]scheduling.WeeklyRule, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT weekday, start_minute, end_minute
+FROM svc_weekly_rules WHERE provider_id = ?
+ORDER BY weekday ASC, start_minute ASC`, providerID)
+	if err != nil {
+		return nil, fmt.Errorf("listing weekly rules: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []scheduling.WeeklyRule{}
+	for rows.Next() {
+		var wd, sm, em int
+		if err := rows.Scan(&wd, &sm, &em); err != nil {
+			return nil, err
+		}
+		out = append(out, scheduling.WeeklyRule{
+			Weekday:     time.Weekday(wd),
+			StartMinute: sm,
+			EndMinute:   em,
+		})
+	}
+	return out, rows.Err()
+}
+
+func (s *ServiceApp) listDateOverrides(ctx context.Context, providerID string) ([]ProviderDateOverride, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, provider_id, override_date, available, start_minute, end_minute, note
+FROM svc_date_overrides WHERE provider_id = ?
+ORDER BY override_date ASC, start_minute ASC`, providerID)
+	if err != nil {
+		return nil, fmt.Errorf("listing date overrides: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []ProviderDateOverride{}
+	for rows.Next() {
+		var o ProviderDateOverride
+		if err := rows.Scan(&o.ID, &o.ProviderID, &o.Date, &o.Available, &o.StartMinute, &o.EndMinute, &o.Note); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+// ListPackages returns all active prepaid session packages.
+func (s *ServiceApp) ListPackages(ctx context.Context) ([]Package, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, slug, title, description, service_id, session_count, price_cents, currency, validity_days, active, created_at, updated_at
+FROM svc_packages WHERE active = ? ORDER BY price_cents ASC`, true)
+	if err != nil {
+		return nil, fmt.Errorf("listing packages: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []Package{}
+	for rows.Next() {
+		p, scanErr := scanPackage(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// -----------------------------------------------------------------------------
+// Live Slot Lookup & Short-Lived Checkout Slot Holds
+// -----------------------------------------------------------------------------
+
+// ListAvailableSlots computes DST-safe bookable slots for a service and provider
+// across [From, To), incorporating add-on durations, prep/cleanup buffers,
+// weekly rules, date overrides/blackouts, and active booking locks.
+func (s *ServiceApp) ListAvailableSlots(ctx context.Context, in SlotQueryInput) ([]scheduling.Slot, error) {
+	svc, err := s.resolveService(ctx, in.ServiceID, in.ServiceSlug)
+	if err != nil {
+		return nil, err
+	}
+	prov, err := s.GetProvider(ctx, in.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+	if !prov.Active {
+		return []scheduling.Slot{}, nil
+	}
+
+	addons, err := s.resolveAddons(ctx, svc.ID, in.AddonIDs)
+	if err != nil {
+		return nil, err
+	}
+	totalMinutes := svc.DurationMinutes
+	for _, a := range addons {
+		totalMinutes += a.ExtraMinutes
+	}
+
+	now := s.now()
+	from := in.From.UTC()
+	if from.IsZero() {
+		from = now
+	}
+	to := in.To.UTC()
+	if to.IsZero() {
+		to = from.Add(7 * 24 * time.Hour)
+	}
+	if !from.Before(to) {
+		return nil, api.UnprocessableEntity("invalid date window", map[string][]string{
+			"to": {"must be after from"},
+		})
+	}
+	if to.Sub(from) > defaultMaxSlotWindow {
+		to = from.Add(defaultMaxSlotWindow)
+	}
+
+	bufBefore := time.Duration(svc.BufferBeforeMinutes) * time.Minute
+	bufAfter := time.Duration(svc.BufferAfterMinutes) * time.Minute
+
+	busy, err := s.schedStore.BusyIntervals(ctx, prov.ID, from.Add(-bufBefore-24*time.Hour), to.Add(bufAfter+24*time.Hour))
+	if err != nil {
+		return nil, fmt.Errorf("loading provider busy intervals: %w", err)
+	}
+
+	overrides := make([]scheduling.DateOverride, 0, len(prov.Overrides))
+	for _, o := range prov.Overrides {
+		overrides = append(overrides, scheduling.DateOverride{
+			Date:        o.Date,
+			Available:   o.Available,
+			StartMinute: o.StartMinute,
+			EndMinute:   o.EndMinute,
+		})
+	}
+
+	slots, err := scheduling.GenerateSlots(
+		scheduling.SlotRequest{
+			ProviderID:   prov.ID,
+			Timezone:     prov.Timezone,
+			From:         from,
+			To:           to,
+			Duration:     time.Duration(totalMinutes) * time.Minute,
+			Step:         s.slotStep,
+			BufferBefore: bufBefore,
+			BufferAfter:  bufAfter,
+			MinLeadTime:  s.minLeadTime,
+			Now:          now,
+		},
+		prov.WeeklyRules,
+		overrides,
+		busy,
+	)
+	if err != nil {
+		if errors.Is(err, scheduling.ErrInvalidTimezone) || errors.Is(err, scheduling.ErrInvalidInput) {
+			return nil, api.UnprocessableEntity("invalid slot request", map[string][]string{"slot": {err.Error()}})
+		}
+		return nil, err
+	}
+	return slots, nil
+}
+
+// AcquireSlotHold acquires a short-lived commerce/holds reservation (TTL 10m,
+// resource_type = "slot", resource_key = "<provider_id>:<slot_start_utc>",
+// TotalCapacity = 1) so two customers cannot race during checkout.
+func (s *ServiceApp) AcquireSlotHold(
+	ctx context.Context,
+	actor *identity.Identity,
+	serviceIDOrSlug string,
+	providerID string,
+	startAt time.Time,
+	addonIDs []string,
+) (SlotHold, error) {
+	if actor == nil {
+		return SlotHold{}, api.Unauthorized("authentication is required")
+	}
+	svc, err := s.resolveService(ctx, serviceIDOrSlug, serviceIDOrSlug)
+	if err != nil {
+		return SlotHold{}, err
+	}
+	prov, err := s.GetProvider(ctx, providerID)
+	if err != nil {
+		return SlotHold{}, err
+	}
+	addons, err := s.resolveAddons(ctx, svc.ID, addonIDs)
+	if err != nil {
+		return SlotHold{}, err
+	}
+
+	totalMinutes, subtotal, deposit, err := computeServicePricing(svc, addons)
+	if err != nil {
+		return SlotHold{}, err
+	}
+
+	startUTC := startAt.UTC()
+	endUTC := startUTC.Add(time.Duration(totalMinutes) * time.Minute)
+	if err := s.verifySlotInAvailability(ctx, svc, prov, startUTC, endUTC); err != nil {
+		return SlotHold{}, err
+	}
+
+	hold, err := s.holdsMgr.Acquire(ctx, holds.AcquireInput{
+		ResourceType:  scheduling.SlotHoldResourceType,
+		ResourceKey:   scheduling.SlotHoldResourceKey(prov.ID, startUTC),
+		OwnerKey:      actor.ID,
+		Quantity:      1,
+		TotalCapacity: 1,
+		TTL:           s.holdTTL,
+	})
+	if err != nil {
+		if errors.Is(err, holds.ErrInsufficientCapacity) {
+			return SlotHold{}, api.Conflict("this slot is currently held by another customer")
+		}
+		return SlotHold{}, fmt.Errorf("acquiring slot hold: %w", err)
+	}
+
+	loc, _ := time.LoadLocation(prov.Timezone)
+	localStart := startUTC.Format(time.RFC3339)
+	if loc != nil {
+		localStart = startUTC.In(loc).Format(time.RFC3339)
+	}
+
+	return SlotHold{
+		HoldID:          hold.ID,
+		ServiceID:       svc.ID,
+		ServiceTitle:    svc.Title,
+		ProviderID:      prov.ID,
+		ProviderName:    prov.Name,
+		StartAt:         startUTC,
+		EndAt:           endUTC,
+		LocalStart:      localStart,
+		Timezone:        prov.Timezone,
+		SubtotalCents:   subtotal.Amount,
+		SubtotalDisplay: subtotal.Format(),
+		DepositCents:    deposit.Amount,
+		DepositDisplay:  deposit.Format(),
+		ExpiresAt:       hold.ExpiresAt,
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Booking Creation, Reschedule, Cancellation & Payment Webhook
+// -----------------------------------------------------------------------------
+
+// CreateBooking atomically reserves the provider's time window via
+// scheduling.Store (rejecting overlapping concurrent bookings with HTTP 409),
+// redeems a prepaid package credit or initiates payment via commerce/payments,
+// and enqueues confirmation + 24h reminder emails via tasks/ + mail/.
+func (s *ServiceApp) CreateBooking(ctx context.Context, actor *identity.Identity, in CreateBookingInput) (CreateBookingResult, error) {
+	if actor == nil {
+		return CreateBookingResult{}, api.Unauthorized("authentication is required")
+	}
+
+	svc, err := s.resolveService(ctx, in.ServiceID, in.ServiceSlug)
+	if err != nil {
+		return CreateBookingResult{}, err
+	}
+	prov, err := s.GetProvider(ctx, in.ProviderID)
+	if err != nil {
+		return CreateBookingResult{}, err
+	}
+	if !prov.Active {
+		return CreateBookingResult{}, api.UnprocessableEntity("provider is not available", map[string][]string{
+			"provider_id": {"provider is inactive"},
+		})
+	}
+
+	startAt, err := time.Parse(time.RFC3339, strings.TrimSpace(in.StartAt))
+	if err != nil {
+		return CreateBookingResult{}, api.UnprocessableEntity("invalid start_at timestamp", map[string][]string{
+			"start_at": {"must be RFC3339 format"},
+		})
+	}
+	startAt = startAt.UTC()
+
+	addons, err := s.resolveAddons(ctx, svc.ID, in.AddonIDs)
+	if err != nil {
+		return CreateBookingResult{}, err
+	}
+	totalMinutes, subtotal, deposit, err := computeServicePricing(svc, addons)
+	if err != nil {
+		return CreateBookingResult{}, err
+	}
+	endAt := startAt.Add(time.Duration(totalMinutes) * time.Minute)
+
+	if err := s.verifySlotInAvailability(ctx, svc, prov, startAt, endAt); err != nil {
+		return CreateBookingResult{}, err
+	}
+
+	useCreditID := strings.TrimSpace(in.UseCreditID)
+	chargeMoney := subtotal
+	if useCreditID != "" {
+		zero, zErr := money.Zero(subtotal.Currency)
+		if zErr != nil {
+			return CreateBookingResult{}, zErr
+		}
+		chargeMoney = zero
+	} else if in.PayDepositOnly && deposit.IsPositive() {
+		chargeMoney = deposit
+	}
+
+	bookingID := "bkg_" + uuid.NewString()
+	bookingNumber := "BKG-" + strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", "")[:8])
+	customerEmail := actor.PrimaryEmail()
+	customerName := strings.TrimSpace(in.CustomerName)
+	if customerName == "" {
+		customerName = customerEmail
+	}
+	addonIDs := make([]string, 0, len(addons))
+	for _, a := range addons {
+		addonIDs = append(addonIDs, a.ID)
+	}
+	addonsJSON, _ := json.Marshal(addonIDs)
+
+	initialStatus := BookingStatusPending
+	if useCreditID != "" || chargeMoney.IsZero() {
+		initialStatus = BookingStatusConfirmed
+	}
+
+	holdID := strings.TrimSpace(in.HoldID)
+	expectedHoldKey := scheduling.SlotHoldResourceKey(prov.ID, startAt)
+	bufBefore := time.Duration(svc.BufferBeforeMinutes) * time.Minute
+	bufAfter := time.Duration(svc.BufferAfterMinutes) * time.Minute
+	now := s.now()
+	nowStr := now.Format(svcTimeFormat)
+
+	// Step 1: Atomically commit hold (if provided), acquire exclusive provider
+	// interval lock, optionally redeem credit, and persist booking row.
+	err = s.db.Atomic(ctx, func(txCtx context.Context) error {
+		if holdID != "" {
+			h, hErr := s.holdsMgr.Get(txCtx, holdID)
+			if hErr != nil {
+				if errors.Is(hErr, holds.ErrHoldNotFound) {
+					return api.UnprocessableEntity("slot hold not found", map[string][]string{"hold_id": {"invalid hold"}})
+				}
+				return hErr
+			}
+			if h.OwnerKey != actor.ID || h.ResourceType != scheduling.SlotHoldResourceType || h.ResourceKey != expectedHoldKey {
+				return api.Forbidden("slot hold does not belong to this booking")
+			}
+			if cErr := s.holdsMgr.Commit(txCtx, holdID); cErr != nil {
+				if errors.Is(cErr, holds.ErrHoldExpired) {
+					return api.Conflict("slot hold expired; please select a slot again")
+				}
+				return api.Conflict("slot hold is no longer active")
+			}
+		}
+
+		if _, lockErr := s.schedStore.Acquire(txCtx, scheduling.AcquireLockInput{
+			ProviderID:   prov.ID,
+			BookingID:    bookingID,
+			StartAt:      startAt,
+			EndAt:        endAt,
+			BufferBefore: bufBefore,
+			BufferAfter:  bufAfter,
+		}); lockErr != nil {
+			if errors.Is(lockErr, scheduling.ErrSlotConflict) {
+				return api.Conflict("selected slot is no longer available")
+			}
+			return lockErr
+		}
+
+		if useCreditID != "" {
+			if err := s.redeemCreditTx(txCtx, useCreditID, actor.ID, svc.ID, now); err != nil {
+				return err
+			}
+		}
+
+		if _, execErr := s.db.ExecContext(txCtx, `
+INSERT INTO svc_bookings (
+	id, booking_number, owner_id, customer_email, customer_name,
+	service_id, provider_id, addon_ids_json, status,
+	start_at, end_at, timezone, currency,
+	subtotal_cents, deposit_cents, paid_cents, refund_cents, cancellation_fee_cents,
+	used_credit_id, hold_id, payment_provider, payment_intent_id, notes,
+	created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, '', ?, ?, ?)`,
+			bookingID, bookingNumber, actor.ID, customerEmail, customerName,
+			svc.ID, prov.ID, string(addonsJSON), initialStatus,
+			startAt.Format(svcTimeFormat), endAt.Format(svcTimeFormat), prov.Timezone, subtotal.Currency.Code,
+			subtotal.Amount, deposit.Amount, int64(0),
+			useCreditID, holdID, s.gateway.Name(), strings.TrimSpace(in.Notes),
+			nowStr, nowStr,
+		); execErr != nil {
+			return fmt.Errorf("inserting booking: %w", execErr)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return CreateBookingResult{}, err
+	}
+
+	// Step 2: Process payment outside the DB lock if a monetary charge is due.
+	var clientSecret string
+	if chargeMoney.IsPositive() {
+		intent, payErr := s.gateway.CreateIntent(ctx, payments.CreateIntentInput{
+			IdempotencyKey: "booking-create:" + bookingID,
+			OrderID:        bookingID,
+			Amount:         chargeMoney,
+			PaymentMethod:  strings.TrimSpace(in.PaymentToken),
+			Description:    fmt.Sprintf("%s with %s (%s)", svc.Title, prov.Name, bookingNumber),
+			Metadata: map[string]string{
+				"booking_id":     bookingID,
+				"booking_number": bookingNumber,
+			},
+		})
+		if payErr != nil {
+			_ = s.abortUnpaidBooking(ctx, bookingID)
+			if errors.Is(payErr, payments.ErrPaymentDeclined) {
+				return CreateBookingResult{}, api.UnprocessableEntity("payment was declined", map[string][]string{
+					"payment_token": {"card was declined"},
+				})
+			}
+			if errors.Is(payErr, payments.ErrInvalidInput) {
+				return CreateBookingResult{}, api.UnprocessableEntity("invalid payment method", map[string][]string{
+					"payment_token": {payErr.Error()},
+				})
+			}
+			return CreateBookingResult{}, fmt.Errorf("creating payment intent: %w", payErr)
+		}
+		if intent.Status == payments.StatusFailed {
+			_ = s.abortUnpaidBooking(ctx, bookingID)
+			reason := strings.TrimSpace(intent.FailureReason)
+			if reason == "" {
+				reason = "card was declined"
+			}
+			return CreateBookingResult{}, api.UnprocessableEntity("payment was declined", map[string][]string{
+				"payment_token": {reason},
+			})
+		}
+
+		clientSecret = intent.ClientSecret
+		nextStatus := BookingStatusPending
+		paidCents := int64(0)
+		if intent.Status == payments.StatusSucceeded {
+			nextStatus = BookingStatusConfirmed
+			paidCents = chargeMoney.Amount
+		}
+
+		if _, updErr := s.db.ExecContext(ctx, `
+UPDATE svc_bookings
+SET status = ?, paid_cents = ?, payment_provider = ?, payment_intent_id = ?, updated_at = ?
+WHERE id = ?`,
+			nextStatus, paidCents, intent.Provider, intent.ID, s.now().Format(svcTimeFormat), bookingID,
+		); updErr != nil {
+			return CreateBookingResult{}, fmt.Errorf("updating booking payment metadata: %w", updErr)
+		}
+		initialStatus = nextStatus
+	}
+
+	bkg, err := s.getBookingByID(ctx, bookingID)
+	if err != nil {
+		return CreateBookingResult{}, err
+	}
+
+	if initialStatus == BookingStatusConfirmed {
+		s.scheduleBookingNotifications(ctx, bkg)
+	}
+
+	return CreateBookingResult{
+		Booking:      bkg,
+		ClientSecret: clientSecret,
+	}, nil
+}
+
+func (s *ServiceApp) abortUnpaidBooking(ctx context.Context, bookingID string) error {
+	return s.db.Atomic(ctx, func(txCtx context.Context) error {
+		if err := s.schedStore.ReleaseByBooking(txCtx, bookingID); err != nil {
+			return err
+		}
+		_, err := s.db.ExecContext(txCtx, `
+UPDATE svc_bookings SET status = ?, updated_at = ? WHERE id = ?`,
+			BookingStatusCanceled, s.now().Format(svcTimeFormat), bookingID,
+		)
+		return err
+	})
+}
+
+// HandlePaymentWebhook verifies raw payment provider webhook signatures and
+// idempotently updates booking status (pending -> confirmed / canceled).
+func (s *ServiceApp) HandlePaymentWebhook(ctx context.Context, provider string, r *http.Request) (payments.WebhookEvent, bool, error) {
+	if !strings.EqualFold(strings.TrimSpace(provider), s.gateway.Name()) {
+		return payments.WebhookEvent{}, false, api.BadRequest("payment provider mismatch")
+	}
+	event, err := s.gateway.ParseWebhook(r)
+	if err != nil {
+		if errors.Is(err, payments.ErrInvalidWebhookSignature) {
+			return payments.WebhookEvent{}, false, api.Unauthorized("invalid webhook signature")
+		}
+		return payments.WebhookEvent{}, false, api.BadRequest(err.Error())
+	}
+
+	var (
+		processed          bool
+		confirmedBookingID string
+	)
+	err = s.db.Atomic(ctx, func(txCtx context.Context) error {
+		firstTime, recErr := s.eventStore.RecordOnce(txCtx, event.Provider, event.ID, event.Type)
+		if recErr != nil {
+			return recErr
+		}
+		if !firstTime {
+			return nil
+		}
+		processed = true
+
+		bookingID := strings.TrimSpace(event.OrderID)
+		if bookingID == "" && strings.TrimSpace(event.IntentID) != "" {
+			_ = s.db.QueryRowContext(txCtx, `SELECT id FROM svc_bookings WHERE payment_intent_id = ?`, event.IntentID).Scan(&bookingID)
+		}
+		if bookingID == "" {
+			return nil
+		}
+
+		nowStr := s.now().Format(svcTimeFormat)
+		switch event.Type {
+		case payments.EventPaymentSucceeded:
+			paidAmt := int64(0)
+			if event.Amount != nil {
+				paidAmt = event.Amount.Amount
+			}
+			res, execErr := s.db.ExecContext(txCtx, `
+UPDATE svc_bookings
+SET status = ?, paid_cents = CASE WHEN ? > 0 THEN ? ELSE paid_cents END, updated_at = ?
+WHERE id = ? AND status = ?`,
+				BookingStatusConfirmed, paidAmt, paidAmt, nowStr, bookingID, BookingStatusPending,
+			)
+			if execErr != nil {
+				return execErr
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				confirmedBookingID = bookingID
+			}
+		case payments.EventPaymentFailed, payments.EventPaymentCanceled:
+			if err := s.schedStore.ReleaseByBooking(txCtx, bookingID); err != nil {
+				return err
+			}
+			if _, execErr := s.db.ExecContext(txCtx, `
+UPDATE svc_bookings SET status = ?, updated_at = ?
+WHERE id = ? AND status = ?`,
+				BookingStatusCanceled, nowStr, bookingID, BookingStatusPending,
+			); execErr != nil {
+				return execErr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return payments.WebhookEvent{}, false, err
+	}
+
+	if confirmedBookingID != "" {
+		if bkg, loadErr := s.getBookingByID(ctx, confirmedBookingID); loadErr == nil {
+			s.scheduleBookingNotifications(ctx, bkg)
+		}
+	}
+	return event, processed, nil
+}
+
+// ListCustomerBookings returns all bookings owned by ownerID ordered newest first.
+func (s *ServiceApp) ListCustomerBookings(ctx context.Context, ownerID string) ([]Booking, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id FROM svc_bookings WHERE owner_id = ? ORDER BY start_at DESC`, strings.TrimSpace(ownerID))
+	if err != nil {
+		return nil, fmt.Errorf("listing customer bookings: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]Booking, 0, len(ids))
+	for _, id := range ids {
+		b, err := s.getBookingByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+// GetBookingForActor retrieves a booking while enforcing strict BOLA (403
+// Forbidden if actor is neither the booking owner nor a staff member holding
+// booking.manage).
+func (s *ServiceApp) GetBookingForActor(ctx context.Context, bookingID string, actor *identity.Identity) (Booking, error) {
+	if actor == nil {
+		return Booking{}, api.Unauthorized("authentication is required")
+	}
+	bkg, err := s.getBookingByID(ctx, bookingID)
+	if err != nil {
+		return Booking{}, err
+	}
+	if err := s.authorizeBookingAccess(ctx, bkg, actor); err != nil {
+		return Booking{}, err
+	}
+	return bkg, nil
+}
+
+// RescheduleBooking moves an existing booking to a new time/provider while
+// enforcing BOLA, reschedule cutoff policy, provider availability, and atomic
+// interval lock updates.
+func (s *ServiceApp) RescheduleBooking(ctx context.Context, bookingID string, actor *identity.Identity, in RescheduleBookingInput) (Booking, error) {
+	if actor == nil {
+		return Booking{}, api.Unauthorized("authentication is required")
+	}
+	bkg, err := s.getBookingByID(ctx, bookingID)
+	if err != nil {
+		return Booking{}, err
+	}
+	if err := s.authorizeBookingAccess(ctx, bkg, actor); err != nil {
+		return Booking{}, err
+	}
+	if bkg.Status != BookingStatusPending && bkg.Status != BookingStatusConfirmed {
+		return Booking{}, api.Conflict("only pending or confirmed bookings can be rescheduled")
+	}
+
+	isManager, err := s.hasBookingManage(ctx, actor)
+	if err != nil {
+		return Booking{}, err
+	}
+	now := s.now()
+	if !isManager && !s.cancelPolicy.CanReschedule(bkg.StartAt, now) {
+		return Booking{}, api.UnprocessableEntity("reschedule window has passed", map[string][]string{
+			"start_at": {fmt.Sprintf("appointments must be rescheduled at least %s in advance", s.cancelPolicy.AllowRescheduleBefore)},
+		})
+	}
+
+	newStart, err := time.Parse(time.RFC3339, strings.TrimSpace(in.StartAt))
+	if err != nil {
+		return Booking{}, api.UnprocessableEntity("invalid start_at timestamp", map[string][]string{
+			"start_at": {"must be RFC3339 format"},
+		})
+	}
+	newStart = newStart.UTC()
+
+	targetProviderID := strings.TrimSpace(in.ProviderID)
+	if targetProviderID == "" {
+		targetProviderID = bkg.ProviderID
+	}
+	prov, err := s.GetProvider(ctx, targetProviderID)
+	if err != nil {
+		return Booking{}, err
+	}
+	svc, err := s.getServiceByID(ctx, bkg.ServiceID)
+	if err != nil {
+		return Booking{}, err
+	}
+
+	duration := bkg.EndAt.Sub(bkg.StartAt)
+	newEnd := newStart.Add(duration)
+	if err := s.verifySlotInAvailability(ctx, svc, prov, newStart, newEnd); err != nil {
+		return Booking{}, err
+	}
+
+	bufBefore := time.Duration(svc.BufferBeforeMinutes) * time.Minute
+	bufAfter := time.Duration(svc.BufferAfterMinutes) * time.Minute
+
+	err = s.db.Atomic(ctx, func(txCtx context.Context) error {
+		if _, lockErr := s.schedStore.Reschedule(txCtx, bkg.ID, scheduling.AcquireLockInput{
+			ProviderID:   prov.ID,
+			BookingID:    bkg.ID,
+			StartAt:      newStart,
+			EndAt:        newEnd,
+			BufferBefore: bufBefore,
+			BufferAfter:  bufAfter,
+		}); lockErr != nil {
+			if errors.Is(lockErr, scheduling.ErrSlotConflict) {
+				return api.Conflict("requested new slot is not available")
+			}
+			return lockErr
+		}
+
+		_, execErr := s.db.ExecContext(txCtx, `
+UPDATE svc_bookings
+SET provider_id = ?, start_at = ?, end_at = ?, timezone = ?, updated_at = ?
+WHERE id = ?`,
+			prov.ID, newStart.Format(svcTimeFormat), newEnd.Format(svcTimeFormat),
+			prov.Timezone, now.Format(svcTimeFormat), bkg.ID,
+		)
+		return execErr
+	})
+	if err != nil {
+		return Booking{}, err
+	}
+
+	updated, err := s.getBookingByID(ctx, bkg.ID)
+	if err != nil {
+		return Booking{}, err
+	}
+	s.scheduleReminderTask(ctx, updated)
+	return updated, nil
+}
+
+// CancelBooking cancels a booking while enforcing BOLA, computing exact
+// fee/refund splits via CancellationPolicy + commerce/money, restoring prepaid
+// package credits when canceled in time, issuing gateway refunds, and releasing
+// the provider's scheduling lock.
+func (s *ServiceApp) CancelBooking(ctx context.Context, bookingID string, actor *identity.Identity) (CancelBookingResult, error) {
+	if actor == nil {
+		return CancelBookingResult{}, api.Unauthorized("authentication is required")
+	}
+	bkg, err := s.getBookingByID(ctx, bookingID)
+	if err != nil {
+		return CancelBookingResult{}, err
+	}
+	if err := s.authorizeBookingAccess(ctx, bkg, actor); err != nil {
+		return CancelBookingResult{}, err
+	}
+	if bkg.Status == BookingStatusCanceled {
+		return CancelBookingResult{}, api.Conflict("booking is already canceled")
+	}
+	if bkg.Status == BookingStatusCompleted || bkg.Status == BookingStatusNoShow {
+		return CancelBookingResult{}, api.Conflict("completed or no-show bookings cannot be canceled")
+	}
+
+	cur, err := money.ParseCurrency(bkg.Currency)
+	if err != nil {
+		cur = money.USD
+	}
+	paidMoney, err := money.New(bkg.PaidCents, cur)
+	if err != nil {
+		return CancelBookingResult{}, err
+	}
+
+	now := s.now()
+	quote, err := s.cancelPolicy.EvaluateCancellation(paidMoney, bkg.StartAt, now)
+	if err != nil {
+		return CancelBookingResult{}, err
+	}
+
+	if quote.Refund.IsPositive() && bkg.PaymentIntentID != "" {
+		if _, refErr := s.gateway.Refund(ctx, payments.RefundInput{
+			IdempotencyKey: "booking-cancel-refund:" + bkg.ID,
+			IntentID:       bkg.PaymentIntentID,
+			Amount:         &quote.Refund,
+			Reason:         "customer_cancellation",
+		}); refErr != nil {
+			return CancelBookingResult{}, fmt.Errorf("refunding canceled booking: %w", refErr)
+		}
+	}
+
+	creditRestored := false
+	err = s.db.Atomic(ctx, func(txCtx context.Context) error {
+		if err := s.schedStore.ReleaseByBooking(txCtx, bkg.ID); err != nil {
+			return err
+		}
+		if bkg.UsedCreditID != "" && !quote.IsLate {
+			res, execErr := s.db.ExecContext(txCtx, `
+UPDATE svc_customer_credits
+SET remaining_sessions = remaining_sessions + 1, updated_at = ?
+WHERE id = ? AND remaining_sessions < total_sessions`,
+				now.Format(svcTimeFormat), bkg.UsedCreditID,
+			)
+			if execErr != nil {
+				return execErr
+			}
+			if n, _ := res.RowsAffected(); n == 1 {
+				creditRestored = true
+			}
+		}
+
+		_, execErr := s.db.ExecContext(txCtx, `
+UPDATE svc_bookings
+SET status = ?, refund_cents = ?, cancellation_fee_cents = ?, updated_at = ?
+WHERE id = ?`,
+			BookingStatusCanceled, quote.Refund.Amount, quote.Fee.Amount, now.Format(svcTimeFormat), bkg.ID,
+		)
+		return execErr
+	})
+	if err != nil {
+		return CancelBookingResult{}, err
+	}
+
+	updated, err := s.getBookingByID(ctx, bkg.ID)
+	if err != nil {
+		return CancelBookingResult{}, err
+	}
+	return CancelBookingResult{
+		Booking:              updated,
+		IsLate:               quote.IsLate,
+		CancellationFeeCents: quote.Fee.Amount,
+		RefundCents:          quote.Refund.Amount,
+		CreditRestored:       creditRestored,
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Prepaid Packages & Customer Credits
+// -----------------------------------------------------------------------------
+
+// ListCustomerCredits returns prepaid session credits owned by ownerID.
+func (s *ServiceApp) ListCustomerCredits(ctx context.Context, ownerID string) ([]CustomerCredit, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT c.id, c.owner_id, c.package_id, p.title, c.service_id,
+	c.total_sessions, c.remaining_sessions, c.payment_intent_id,
+	c.expires_at, c.created_at, c.updated_at
+FROM svc_customer_credits c
+INNER JOIN svc_packages p ON p.id = c.package_id
+WHERE c.owner_id = ?
+ORDER BY c.created_at DESC`, strings.TrimSpace(ownerID))
+	if err != nil {
+		return nil, fmt.Errorf("listing customer credits: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []CustomerCredit{}
+	for rows.Next() {
+		var cc CustomerCredit
+		var expRaw sql.NullString
+		var cRaw, uRaw string
+		if scanErr := rows.Scan(
+			&cc.ID, &cc.OwnerID, &cc.PackageID, &cc.PackageTitle, &cc.ServiceID,
+			&cc.TotalSessions, &cc.RemainingSessions, &cc.PaymentIntentID,
+			&expRaw, &cRaw, &uRaw,
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		if expRaw.Valid && expRaw.String != "" {
+			if t, parseErr := time.Parse(svcTimeFormat, expRaw.String); parseErr == nil {
+				cc.ExpiresAt = &t
+			}
+		}
+		cc.CreatedAt, _ = time.Parse(svcTimeFormat, cRaw)
+		cc.UpdatedAt, _ = time.Parse(svcTimeFormat, uRaw)
+		out = append(out, cc)
+	}
+	return out, rows.Err()
+}
+
+// PurchasePackage charges the customer for a prepaid package via
+// commerce/payments and issues a CustomerCredit with SessionCount sessions.
+func (s *ServiceApp) PurchasePackage(ctx context.Context, actor *identity.Identity, packageSlug, paymentToken string) (CustomerCredit, error) {
+	if actor == nil {
+		return CustomerCredit{}, api.Unauthorized("authentication is required")
+	}
+	row := s.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, service_id, session_count, price_cents, currency, validity_days, active, created_at, updated_at
+FROM svc_packages WHERE slug = ? AND active = ?`, strings.TrimSpace(packageSlug), true)
+	pkg, err := scanPackage(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return CustomerCredit{}, api.NotFound("package not found")
+		}
+		return CustomerCredit{}, err
+	}
+
+	cur, err := money.ParseCurrency(pkg.Currency)
+	if err != nil {
+		cur = money.USD
+	}
+	priceMoney, err := money.New(pkg.PriceCents, cur)
+	if err != nil {
+		return CustomerCredit{}, err
+	}
+
+	creditID := "crd_" + uuid.NewString()
+	intent, payErr := s.gateway.CreateIntent(ctx, payments.CreateIntentInput{
+		IdempotencyKey: "package-purchase:" + creditID,
+		OrderID:        creditID,
+		Amount:         priceMoney,
+		PaymentMethod:  strings.TrimSpace(paymentToken),
+		Description:    fmt.Sprintf("Prepaid package: %s (%d sessions)", pkg.Title, pkg.SessionCount),
+	})
+	if payErr != nil {
+		if errors.Is(payErr, payments.ErrPaymentDeclined) {
+			return CustomerCredit{}, api.UnprocessableEntity("payment was declined", map[string][]string{
+				"payment_token": {"card was declined"},
+			})
+		}
+		if errors.Is(payErr, payments.ErrInvalidInput) {
+			return CustomerCredit{}, api.UnprocessableEntity("invalid payment method", map[string][]string{
+				"payment_token": {payErr.Error()},
+			})
+		}
+		return CustomerCredit{}, fmt.Errorf("charging package purchase: %w", payErr)
+	}
+	if intent.Status == payments.StatusFailed {
+		reason := strings.TrimSpace(intent.FailureReason)
+		if reason == "" {
+			reason = "card was declined"
+		}
+		return CustomerCredit{}, api.UnprocessableEntity("payment was declined", map[string][]string{
+			"payment_token": {reason},
+		})
+	}
+	if intent.Status != payments.StatusSucceeded {
+		return CustomerCredit{}, api.UnprocessableEntity("payment confirmation required to activate package", map[string][]string{
+			"payment_token": {"supply a valid payment_token (e.g. tok_ok in dev mode)"},
+		})
+	}
+
+	now := s.now()
+	nowStr := now.Format(svcTimeFormat)
+	var expPtr *time.Time
+	var expVal any
+	if pkg.ValidityDays > 0 {
+		exp := now.AddDate(0, 0, pkg.ValidityDays)
+		expPtr = &exp
+		expVal = exp.Format(svcTimeFormat)
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO svc_customer_credits (
+	id, owner_id, package_id, service_id, total_sessions, remaining_sessions,
+	payment_intent_id, expires_at, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		creditID, actor.ID, pkg.ID, pkg.ServiceID, pkg.SessionCount, pkg.SessionCount,
+		intent.ID, expVal, nowStr, nowStr,
+	); err != nil {
+		return CustomerCredit{}, fmt.Errorf("creating customer credit: %w", err)
+	}
+
+	return CustomerCredit{
+		ID:                creditID,
+		OwnerID:           actor.ID,
+		PackageID:         pkg.ID,
+		PackageTitle:      pkg.Title,
+		ServiceID:         pkg.ServiceID,
+		TotalSessions:     pkg.SessionCount,
+		RemainingSessions: pkg.SessionCount,
+		PaymentIntentID:   intent.ID,
+		ExpiresAt:         expPtr,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}, nil
+}
+
+func (s *ServiceApp) redeemCreditTx(txCtx context.Context, creditID, ownerID, serviceID string, now time.Time) error {
+	var (
+		credOwner   string
+		credService string
+		remaining   int
+		expRaw      sql.NullString
+	)
+	err := s.db.QueryRowContext(txCtx, `
+SELECT owner_id, service_id, remaining_sessions, expires_at
+FROM svc_customer_credits WHERE id = ?`, creditID).Scan(&credOwner, &credService, &remaining, &expRaw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return api.UnprocessableEntity("credit not found", map[string][]string{"use_credit_id": {"invalid credit"}})
+		}
+		return err
+	}
+	if credOwner != ownerID {
+		return api.Forbidden("credit does not belong to this customer")
+	}
+	if credService != "" && credService != serviceID {
+		return api.UnprocessableEntity("credit is not valid for this service", map[string][]string{"use_credit_id": {"credit applies to a different service"}})
+	}
+	if expRaw.Valid && expRaw.String != "" {
+		if exp, parseErr := time.Parse(svcTimeFormat, expRaw.String); parseErr == nil && !now.Before(exp) {
+			return api.UnprocessableEntity("credit has expired", map[string][]string{"use_credit_id": {"credit expired"}})
+		}
+	}
+
+	res, err := s.db.ExecContext(txCtx, `
+UPDATE svc_customer_credits
+SET remaining_sessions = remaining_sessions - 1, updated_at = ?
+WHERE id = ? AND owner_id = ? AND remaining_sessions > 0`,
+		now.Format(svcTimeFormat), creditID, ownerID,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return api.Conflict("no remaining sessions on this credit")
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+// Staff Schedule Portal Operations (guarded by perm.Require("booking.manage"))
+// -----------------------------------------------------------------------------
+
+// ListStaffBookings returns bookings matching optional staff filters ordered by start_at ASC.
+func (s *ServiceApp) ListStaffBookings(ctx context.Context, filter StaffBookingsFilter) ([]Booking, error) {
+	query := `SELECT id FROM svc_bookings WHERE 1 = 1`
+	args := []any{}
+	if pid := strings.TrimSpace(filter.ProviderID); pid != "" {
+		query += ` AND provider_id = ?`
+		args = append(args, pid)
+	}
+	if st := strings.TrimSpace(filter.Status); st != "" {
+		query += ` AND status = ?`
+		args = append(args, st)
+	}
+	if d := strings.TrimSpace(filter.Date); d != "" {
+		if day, parseErr := time.Parse("2006-01-02", d); parseErr == nil {
+			query += ` AND start_at >= ? AND start_at < ?`
+			args = append(args,
+				day.UTC().Format(svcTimeFormat),
+				day.UTC().Add(24*time.Hour).Format(svcTimeFormat),
+			)
+		}
+	}
+	query += ` ORDER BY start_at ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing staff bookings: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]Booking, 0, len(ids))
+	for _, id := range ids {
+		b, err := s.getBookingByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+// UpdateBookingStatusStaff transitions a booking to checked_in, completed,
+// no_show, or canceled from the staff portal.
+func (s *ServiceApp) UpdateBookingStatusStaff(ctx context.Context, bookingID, nextStatus string) (Booking, error) {
+	nextStatus = strings.ToLower(strings.TrimSpace(nextStatus))
+	valid := []string{BookingStatusConfirmed, BookingStatusCheckedIn, BookingStatusCompleted, BookingStatusNoShow, BookingStatusCanceled}
+	if !slices.Contains(valid, nextStatus) {
+		return Booking{}, api.UnprocessableEntity("invalid booking status", map[string][]string{
+			"status": {"must be one of confirmed, checked_in, completed, no_show, canceled"},
+		})
+	}
+
+	bkg, err := s.getBookingByID(ctx, bookingID)
+	if err != nil {
+		return Booking{}, err
+	}
+
+	err = s.db.Atomic(ctx, func(txCtx context.Context) error {
+		if nextStatus == BookingStatusCanceled {
+			if err := s.schedStore.ReleaseByBooking(txCtx, bkg.ID); err != nil {
+				return err
+			}
+		}
+		_, execErr := s.db.ExecContext(txCtx, `
+UPDATE svc_bookings SET status = ?, updated_at = ? WHERE id = ?`,
+			nextStatus, s.now().Format(svcTimeFormat), bkg.ID,
+		)
+		return execErr
+	})
+	if err != nil {
+		return Booking{}, err
+	}
+	return s.getBookingByID(ctx, bkg.ID)
+}
+
+// ReplaceProviderWeeklyRules replaces all weekly working rules for providerID.
+func (s *ServiceApp) ReplaceProviderWeeklyRules(ctx context.Context, providerID string, rules []scheduling.WeeklyRule) (Provider, error) {
+	prov, err := s.GetProvider(ctx, providerID)
+	if err != nil {
+		return Provider{}, err
+	}
+	for _, r := range rules {
+		if err := r.Validate(); err != nil {
+			return Provider{}, api.UnprocessableEntity("invalid weekly availability rule", map[string][]string{
+				"rules": {err.Error()},
+			})
+		}
+	}
+
+	nowStr := s.now().Format(svcTimeFormat)
+	err = s.db.Atomic(ctx, func(txCtx context.Context) error {
+		if _, err := s.db.ExecContext(txCtx, `DELETE FROM svc_weekly_rules WHERE provider_id = ?`, prov.ID); err != nil {
+			return err
+		}
+		for _, r := range rules {
+			if _, err := s.db.ExecContext(txCtx, `
+INSERT INTO svc_weekly_rules (id, provider_id, weekday, start_minute, end_minute, created_at)
+VALUES (?, ?, ?, ?, ?, ?)`,
+				"wrl_"+uuid.NewString(), prov.ID, int(r.Weekday), r.StartMinute, r.EndMinute, nowStr,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return Provider{}, err
+	}
+	return s.GetProvider(ctx, prov.ID)
+}
+
+// AddProviderDateOverride records a date blackout or custom hours override.
+func (s *ServiceApp) AddProviderDateOverride(ctx context.Context, providerID string, ov scheduling.DateOverride, note string) (ProviderDateOverride, error) {
+	prov, err := s.GetProvider(ctx, providerID)
+	if err != nil {
+		return ProviderDateOverride{}, err
+	}
+	if err := ov.Validate(); err != nil {
+		return ProviderDateOverride{}, api.UnprocessableEntity("invalid date override", map[string][]string{
+			"date": {err.Error()},
+		})
+	}
+
+	rec := ProviderDateOverride{
+		ID:          "ovr_" + uuid.NewString(),
+		ProviderID:  prov.ID,
+		Date:        strings.TrimSpace(ov.Date),
+		Available:   ov.Available,
+		StartMinute: ov.StartMinute,
+		EndMinute:   ov.EndMinute,
+		Note:        strings.TrimSpace(note),
+	}
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO svc_date_overrides (id, provider_id, override_date, available, start_minute, end_minute, note, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.ProviderID, rec.Date, rec.Available, rec.StartMinute, rec.EndMinute, rec.Note, s.now().Format(svcTimeFormat),
+	); err != nil {
+		return ProviderDateOverride{}, fmt.Errorf("inserting date override: %w", err)
+	}
+	return rec, nil
+}
+
+// -----------------------------------------------------------------------------
+// Notifications (Confirmation + 24h Reminder via tasks/ + mail/)
+// -----------------------------------------------------------------------------
+
+func (s *ServiceApp) scheduleBookingNotifications(ctx context.Context, bkg Booking) {
+	if s.mailer != nil && strings.TrimSpace(bkg.CustomerEmail) != "" {
+		_, _ = s.mailer.SendAsync(ctx, mail.Message{
+			To:      []string{bkg.CustomerEmail},
+			Subject: fmt.Sprintf("Booking Confirmed: %s (%s)", bkg.ServiceTitle, bkg.BookingNumber),
+			TextBody: fmt.Sprintf(
+				"Hi %s,\n\nYour appointment %s for %s with %s is confirmed for %s (%s).\n\nThank you!\n",
+				bkg.CustomerName, bkg.BookingNumber, bkg.ServiceTitle, bkg.ProviderName, bkg.LocalStart, bkg.Timezone,
+			),
+		})
+	}
+	s.scheduleReminderTask(ctx, bkg)
+}
+
+func (s *ServiceApp) scheduleReminderTask(ctx context.Context, bkg Booking) {
+	if s.tasksMgr == nil {
+		return
+	}
+	runAt := bkg.StartAt.UTC().Add(-reminderLeadDuration)
+	key := fmt.Sprintf("%s:%s:%d", bookingReminderTask, bkg.ID, bkg.StartAt.UTC().Unix())
+	_, _ = tasks.Enqueue(
+		ctx,
+		s.tasksMgr,
+		s.reminderTaskDefinition(),
+		BookingReminderPayload{BookingID: bkg.ID},
+		tasks.WithRunAt(runAt),
+		tasks.WithIdempotencyKey(key),
+	)
+}
+
+func (s *ServiceApp) sendBookingReminder(ctx context.Context, bookingID string) error {
+	if s.mailer == nil {
+		return nil
+	}
+	bkg, err := s.getBookingByID(ctx, bookingID)
+	if err != nil {
+		return nil
+	}
+	if bkg.Status != BookingStatusConfirmed && bkg.Status != BookingStatusPending {
+		return nil
+	}
+	if strings.TrimSpace(bkg.CustomerEmail) == "" {
+		return nil
+	}
+	return s.mailer.Send(ctx, mail.Message{
+		To:      []string{bkg.CustomerEmail},
+		Subject: fmt.Sprintf("Reminder: %s tomorrow (%s)", bkg.ServiceTitle, bkg.BookingNumber),
+		TextBody: fmt.Sprintf(
+			"Hi %s,\n\nThis is a friendly reminder for your upcoming %s with %s on %s (%s).\n",
+			bkg.CustomerName, bkg.ServiceTitle, bkg.ProviderName, bkg.LocalStart, bkg.Timezone,
+		),
+	})
+}
+
+// -----------------------------------------------------------------------------
+// Internal Helpers & Scanners
+// -----------------------------------------------------------------------------
+
+func (s *ServiceApp) hasBookingManage(ctx context.Context, actor *identity.Identity) (bool, error) {
+	if actor == nil {
+		return false, nil
+	}
+	if actor.IsSuperuser {
+		return true, nil
+	}
+	if s.perms == nil {
+		return actor.IsStaff, nil
+	}
+	return s.perms.HasPermission(ctx, actor, permBookingManage)
+}
+
+func (s *ServiceApp) authorizeBookingAccess(ctx context.Context, bkg Booking, actor *identity.Identity) error {
+	if actor == nil {
+		return api.Unauthorized("authentication is required")
+	}
+	if bkg.OwnerID != "" && bkg.OwnerID == actor.ID {
+		return nil
+	}
+	allowed, err := s.hasBookingManage(ctx, actor)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return api.Forbidden("you do not have access to this booking")
+	}
+	return nil
+}
+
+func (s *ServiceApp) resolveService(ctx context.Context, id, slug string) (Service, error) {
+	if id = strings.TrimSpace(id); id != "" {
+		if svc, err := s.getServiceByID(ctx, id); err == nil {
+			if !svc.Active {
+				return Service{}, api.NotFound("service not found")
+			}
+			return svc, nil
+		}
+	}
+	if slug = strings.TrimSpace(slug); slug != "" {
+		return s.GetServiceBySlug(ctx, slug)
+	}
+	return Service{}, api.UnprocessableEntity("service is required", map[string][]string{
+		"service_slug": {"service_id or service_slug is required"},
+	})
+}
+
+func (s *ServiceApp) resolveAddons(ctx context.Context, serviceID string, addonIDs []string) ([]Addon, error) {
+	if len(addonIDs) == 0 {
+		return nil, nil
+	}
+	available, err := s.listAddonsForService(ctx, serviceID, true)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]Addon, len(available))
+	for _, a := range available {
+		byID[a.ID] = a
+	}
+	seen := make(map[string]struct{}, len(addonIDs))
+	selected := make([]Addon, 0, len(addonIDs))
+	for _, rawID := range addonIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		a, ok := byID[id]
+		if !ok {
+			return nil, api.UnprocessableEntity("invalid addon for service", map[string][]string{
+				"addon_ids": {fmt.Sprintf("addon %q is not valid for this service", id)},
+			})
+		}
+		seen[id] = struct{}{}
+		selected = append(selected, a)
+	}
+	return selected, nil
+}
+
+func computeServicePricing(svc Service, addons []Addon) (int, money.Money, money.Money, error) {
+	cur, err := money.ParseCurrency(svc.Currency)
+	if err != nil {
+		cur = money.USD
+	}
+	subtotal, err := money.New(svc.PriceCents, cur)
+	if err != nil {
+		return 0, money.Money{}, money.Money{}, err
+	}
+	totalMinutes := svc.DurationMinutes
+	for _, a := range addons {
+		totalMinutes += a.ExtraMinutes
+		addonAmt, err := money.New(a.PriceCents, cur)
+		if err != nil {
+			return 0, money.Money{}, money.Money{}, err
+		}
+		subtotal, err = subtotal.Add(addonAmt)
+		if err != nil {
+			return 0, money.Money{}, money.Money{}, err
+		}
+	}
+	depositCents := svc.DepositCents
+	if depositCents > subtotal.Amount {
+		depositCents = subtotal.Amount
+	}
+	deposit, err := money.New(depositCents, cur)
+	if err != nil {
+		return 0, money.Money{}, money.Money{}, err
+	}
+	return totalMinutes, subtotal, deposit, nil
+}
+
+func (s *ServiceApp) verifySlotInAvailability(ctx context.Context, svc Service, prov Provider, startUTC, endUTC time.Time) error {
+	now := s.now()
+	if startUTC.Before(now.Add(s.minLeadTime)) {
+		return api.UnprocessableEntity("selected slot does not meet minimum lead time", map[string][]string{
+			"start_at": {"slot is too soon or in the past"},
+		})
+	}
+	overrides := make([]scheduling.DateOverride, 0, len(prov.Overrides))
+	for _, o := range prov.Overrides {
+		overrides = append(overrides, scheduling.DateOverride{
+			Date:        o.Date,
+			Available:   o.Available,
+			StartMinute: o.StartMinute,
+			EndMinute:   o.EndMinute,
+		})
+	}
+	// Check that [startUTC, endUTC) fits completely inside the provider's rules/overrides
+	// (using Step=1m or Duration check on a narrow window [startUTC, endUTC]).
+	slots, err := scheduling.GenerateSlots(
+		scheduling.SlotRequest{
+			ProviderID:  prov.ID,
+			Timezone:    prov.Timezone,
+			From:        startUTC,
+			To:          endUTC,
+			Duration:    endUTC.Sub(startUTC),
+			Step:        time.Minute,
+			MinLeadTime: s.minLeadTime,
+			Now:         now,
+		},
+		prov.WeeklyRules,
+		overrides,
+		nil,
+	)
+	if err != nil {
+		return api.UnprocessableEntity("invalid booking window", map[string][]string{"start_at": {err.Error()}})
+	}
+	for _, sl := range slots {
+		if sl.Start.Equal(startUTC) && sl.End.Equal(endUTC) {
+			return nil
+		}
+	}
+	return api.UnprocessableEntity("provider is not available at the requested time", map[string][]string{
+		"start_at": {"outside provider availability hours"},
+	})
+}
+
+func (s *ServiceApp) getBookingByID(ctx context.Context, id string) (Booking, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Booking{}, api.NotFound("booking not found")
+	}
+
+	var (
+		b                          Booking
+		ownerID                    sql.NullString
+		addonsJSON                 string
+		startRaw, endRaw, cRaw, uRaw string
+	)
+	err := s.db.QueryRowContext(ctx, `
+SELECT b.id, b.booking_number, b.owner_id, b.customer_email, b.customer_name,
+	b.service_id, sv.title, sv.slug, b.provider_id, pr.name,
+	b.addon_ids_json, b.status, b.start_at, b.end_at, b.timezone, b.currency,
+	b.subtotal_cents, b.deposit_cents, b.paid_cents, b.refund_cents, b.cancellation_fee_cents,
+	b.used_credit_id, b.hold_id, b.payment_provider, b.payment_intent_id, b.notes,
+	b.created_at, b.updated_at
+FROM svc_bookings b
+INNER JOIN svc_services sv ON sv.id = b.service_id
+INNER JOIN svc_providers pr ON pr.id = b.provider_id
+WHERE b.id = ?`, id).Scan(
+		&b.ID, &b.BookingNumber, &ownerID, &b.CustomerEmail, &b.CustomerName,
+		&b.ServiceID, &b.ServiceTitle, &b.ServiceSlug, &b.ProviderID, &b.ProviderName,
+		&addonsJSON, &b.Status, &startRaw, &endRaw, &b.Timezone, &b.Currency,
+		&b.SubtotalCents, &b.DepositCents, &b.PaidCents, &b.RefundCents, &b.CancellationFeeCents,
+		&b.UsedCreditID, &b.HoldID, &b.PaymentProvider, &b.PaymentIntentID, &b.Notes,
+		&cRaw, &uRaw,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Booking{}, api.NotFound("booking not found")
+		}
+		return Booking{}, fmt.Errorf("loading booking %s: %w", id, err)
+	}
+
+	if ownerID.Valid {
+		b.OwnerID = ownerID.String
+	}
+	_ = json.Unmarshal([]byte(addonsJSON), &b.AddonIDs)
+	b.StartAt, _ = time.Parse(svcTimeFormat, startRaw)
+	b.EndAt, _ = time.Parse(svcTimeFormat, endRaw)
+	b.CreatedAt, _ = time.Parse(svcTimeFormat, cRaw)
+	b.UpdatedAt, _ = time.Parse(svcTimeFormat, uRaw)
+
+	loc, _ := time.LoadLocation(b.Timezone)
+	if loc != nil {
+		b.LocalStart = b.StartAt.In(loc).Format(time.RFC3339)
+		b.LocalEnd = b.EndAt.In(loc).Format(time.RFC3339)
+	} else {
+		b.LocalStart = b.StartAt.UTC().Format(time.RFC3339)
+		b.LocalEnd = b.EndAt.UTC().Format(time.RFC3339)
+	}
+
+	b.SubtotalDisplay = formatMoneyMinor(b.SubtotalCents, b.Currency)
+	b.DepositDisplay = formatMoneyMinor(b.DepositCents, b.Currency)
+	b.PaidDisplay = formatMoneyMinor(b.PaidCents, b.Currency)
+	b.RefundDisplay = formatMoneyMinor(b.RefundCents, b.Currency)
+	b.CancellationFeeDisp = formatMoneyMinor(b.CancellationFeeCents, b.Currency)
+	return b, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanService(row rowScanner) (Service, error) {
+	var svc Service
+	var cRaw, uRaw string
+	if err := row.Scan(
+		&svc.ID, &svc.Slug, &svc.Title, &svc.Description,
+		&svc.DurationMinutes, &svc.BufferBeforeMinutes, &svc.BufferAfterMinutes,
+		&svc.PriceCents, &svc.DepositCents, &svc.Currency, &svc.Active, &cRaw, &uRaw,
+	); err != nil {
+		return Service{}, err
+	}
+	svc.PriceDisplay = formatMoneyMinor(svc.PriceCents, svc.Currency)
+	svc.DepositDisplay = formatMoneyMinor(svc.DepositCents, svc.Currency)
+	svc.CreatedAt, _ = time.Parse(svcTimeFormat, cRaw)
+	svc.UpdatedAt, _ = time.Parse(svcTimeFormat, uRaw)
+	return svc, nil
+}
+
+func scanProvider(row rowScanner) (Provider, error) {
+	var p Provider
+	var idPtr sql.NullString
+	var cRaw, uRaw string
+	if err := row.Scan(
+		&p.ID, &idPtr, &p.Slug, &p.Name, &p.Bio, &p.Timezone, &p.Active, &cRaw, &uRaw,
+	); err != nil {
+		return Provider{}, err
+	}
+	if idPtr.Valid {
+		p.IdentityID = idPtr.String
+	}
+	p.CreatedAt, _ = time.Parse(svcTimeFormat, cRaw)
+	p.UpdatedAt, _ = time.Parse(svcTimeFormat, uRaw)
+	return p, nil
+}
+
+func scanPackage(row rowScanner) (Package, error) {
+	var p Package
+	var svcPtr sql.NullString
+	var cRaw, uRaw string
+	if err := row.Scan(
+		&p.ID, &p.Slug, &p.Title, &p.Description, &svcPtr,
+		&p.SessionCount, &p.PriceCents, &p.Currency, &p.ValidityDays, &p.Active, &cRaw, &uRaw,
+	); err != nil {
+		return Package{}, err
+	}
+	if svcPtr.Valid {
+		p.ServiceID = svcPtr.String
+	}
+	p.PriceDisplay = formatMoneyMinor(p.PriceCents, p.Currency)
+	p.CreatedAt, _ = time.Parse(svcTimeFormat, cRaw)
+	p.UpdatedAt, _ = time.Parse(svcTimeFormat, uRaw)
+	return p, nil
+}
+
+func formatMoneyMinor(amount int64, currencyCode string) string {
+	cur, err := money.ParseCurrency(currencyCode)
+	if err != nil {
+		cur = money.USD
+	}
+	m, err := money.New(amount, cur)
+	if err != nil {
+		return fmt.Sprintf("%d %s", amount, cur.Code)
+	}
+	return m.Format()
+}
+
+func escapeSQLiteLike(s string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return replacer.Replace(s)
+}

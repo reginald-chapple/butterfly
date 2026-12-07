@@ -1,0 +1,669 @@
+package main
+
+import (
+	"embed"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/perm"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/commerce/scheduling"
+	"[[ .ButterflyModule ]]/web/htmx"
+)
+
+//go:embed templates
+var embeddedTemplates embed.FS
+
+type homePageData struct {
+	Query    string
+	Services []Service
+	Packages []Package
+}
+
+type serviceDetailPageData struct {
+	Service          Service
+	Providers        []Provider
+	SelectedProvider Provider
+	SelectedDate     string
+	ViewMode         string
+	Slots            []scheduling.Slot
+}
+
+type slotPickerData struct {
+	Service          Service
+	SelectedProvider Provider
+	SelectedDate     string
+	PrevDate         string
+	NextDate         string
+	ViewMode         string
+	SelectedAddons   []string
+	Slots            []scheduling.Slot
+}
+
+type bookCheckoutPageData struct {
+	Service        Service
+	Provider       Provider
+	StartAt        string
+	LocalStart     string
+	HoldID         string
+	HoldExpiresAt  string
+	AddonIDs       []string
+	PayDepositOnly bool
+	UseCreditID    string
+	CustomerName   string
+	Notes          string
+	PaymentToken   string
+	Credits        []CustomerCredit
+	IsDevGateway   bool
+}
+
+type bookingsPageData struct {
+	Bookings []Booking
+	Credits  []CustomerCredit
+}
+
+type bookingDetailPageData struct {
+	Booking      Booking
+	Providers    []Provider
+	RescheduleAt string
+}
+
+type staffSchedulePageData struct {
+	Bookings   []Booking
+	Providers  []Provider
+	FilterDate string
+	FilterProv string
+	FilterStat string
+}
+
+type authFormData struct {
+	Email string
+	Next  string
+}
+
+func (s *ServiceApp) registerWebRoutes(r *api.Router) error {
+	if err := htmx.MountStatic(r, "/static"); err != nil {
+		return err
+	}
+
+	tmplFS, err := fs.Sub(embeddedTemplates, "templates")
+	if err != nil {
+		return err
+	}
+	renderer, err := htmx.NewRenderer(tmplFS)
+	if err != nil {
+		return err
+	}
+
+	web := r.Group("", htmx.SecurityHeaders()).ExcludeOpenAPI()
+
+	// 1. Public Service Catalog & Prepaid Packages
+	if err := web.HandleFunc(http.MethodGet, "/", func(w http.ResponseWriter, req *http.Request) {
+		query := strings.TrimSpace(req.URL.Query().Get("q"))
+		services, err := s.ListServices(req.Context(), query)
+		if err != nil {
+			http.Error(w, "failed to load services", http.StatusInternalServerError)
+			return
+		}
+		packages, _ := s.ListPackages(req.Context())
+		pd := htmx.NewPageData(req, "Book a Service", homePageData{
+			Query:    query,
+			Services: services,
+			Packages: packages,
+		})
+		if htmx.IsHTMX(req) {
+			_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/service_grid.html", "service_grid", pd)
+			return
+		}
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/home.html", pd)
+	}, api.WithName("web.home")); err != nil {
+		return err
+	}
+
+	// 2. Service Detail Page with Slot Picker
+	if err := web.HandleFunc(http.MethodGet, "/services/{slug}", func(w http.ResponseWriter, req *http.Request) {
+		svc, err := s.GetServiceBySlug(req.Context(), req.PathValue("slug"))
+		if err != nil {
+			http.NotFound(w, req)
+			return
+		}
+		providers, err := s.ListProviders(req.Context())
+		if err != nil {
+			http.Error(w, "failed to load providers", http.StatusInternalServerError)
+			return
+		}
+		selectedProv := pickProvider(providers, req.URL.Query().Get("provider_id"))
+		viewMode := normalizeViewMode(req.URL.Query().Get("view"))
+		selectedDate, fromUTC, toUTC := resolveDateWindow(s.now(), req.URL.Query().Get("date"), viewMode, selectedProv.Timezone)
+
+		var slots []scheduling.Slot
+		if selectedProv.ID != "" {
+			slots, _ = s.ListAvailableSlots(req.Context(), SlotQueryInput{
+				ServiceID:  svc.ID,
+				ProviderID: selectedProv.ID,
+				From:       fromUTC,
+				To:         toUTC,
+			})
+		}
+
+		pd := htmx.NewPageData(req, svc.Title, serviceDetailPageData{
+			Service:          svc,
+			Providers:        providers,
+			SelectedProvider: selectedProv,
+			SelectedDate:     selectedDate,
+			ViewMode:         viewMode,
+			Slots:            slots,
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/service_detail.html", pd)
+	}, api.WithName("web.services.detail")); err != nil {
+		return err
+	}
+
+	// 3. Interactive Day/Week HTMX Slot Picker Fragment
+	if err := web.HandleFunc(http.MethodGet, "/services/{slug}/slots", func(w http.ResponseWriter, req *http.Request) {
+		svc, err := s.GetServiceBySlug(req.Context(), req.PathValue("slug"))
+		if err != nil {
+			http.NotFound(w, req)
+			return
+		}
+		providers, err := s.ListProviders(req.Context())
+		if err != nil {
+			http.Error(w, "failed to load providers", http.StatusInternalServerError)
+			return
+		}
+		selectedProv := pickProvider(providers, req.URL.Query().Get("provider_id"))
+		viewMode := normalizeViewMode(req.URL.Query().Get("view"))
+		selectedDate, fromUTC, toUTC := resolveDateWindow(s.now(), req.URL.Query().Get("date"), viewMode, selectedProv.Timezone)
+		addonIDs := req.URL.Query()["addon_ids"]
+
+		var slots []scheduling.Slot
+		if selectedProv.ID != "" {
+			slots, _ = s.ListAvailableSlots(req.Context(), SlotQueryInput{
+				ServiceID:  svc.ID,
+				ProviderID: selectedProv.ID,
+				AddonIDs:   addonIDs,
+				From:       fromUTC,
+				To:         toUTC,
+			})
+		}
+
+		baseDay, _ := time.Parse("2006-01-02", selectedDate)
+		stepDays := 1
+		if viewMode == "week" {
+			stepDays = 7
+		}
+		pd := htmx.NewPageData(req, svc.Title, slotPickerData{
+			Service:          svc,
+			SelectedProvider: selectedProv,
+			SelectedDate:     selectedDate,
+			PrevDate:         baseDay.AddDate(0, 0, -stepDays).Format("2006-01-02"),
+			NextDate:         baseDay.AddDate(0, 0, stepDays).Format("2006-01-02"),
+			ViewMode:         viewMode,
+			SelectedAddons:   addonIDs,
+			Slots:            slots,
+		})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/slot_picker.html", "slot_picker", pd)
+	}, api.WithName("web.services.slots")); err != nil {
+		return err
+	}
+
+	// 4. Auth Pages (Login / Register)
+	if err := web.HandleFunc(http.MethodGet, "/login", func(w http.ResponseWriter, req *http.Request) {
+		if _, ok := session.IdentityFromContext(req.Context()); ok {
+			htmx.Redirect(w, req, "/")
+			return
+		}
+		pd := htmx.NewPageData(req, "Sign in", authFormData{
+			Next: htmx.SafeRedirectTarget(req.URL.Query().Get("next"), "/"),
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/login.html", pd)
+	}, api.WithName("web.login.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/login", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		email := strings.TrimSpace(req.PostForm.Get("email"))
+		password := req.PostForm.Get("password")
+		next := htmx.SafeRedirectTarget(req.PostForm.Get("next"), "/")
+
+		res, err := s.flows.Login(req.Context(), email, password, false, session.IssueOptions{
+			UserAgent: req.UserAgent(),
+		})
+		if err != nil {
+			pd := htmx.NewPageData(req, "Sign in", authFormData{Email: email, Next: next})
+			pd.Errors = htmx.FormErrors{
+				Detail: "Invalid email or password.",
+				Status: http.StatusUnprocessableEntity,
+			}
+			_ = renderer.RenderPage(w, req, http.StatusUnprocessableEntity, "pages/login.html", pd)
+			return
+		}
+		s.sessions.SetBrowserCookies(w, res.Session)
+		htmx.Redirect(w, req, next)
+	}, api.WithName("web.login.submit")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodGet, "/register", func(w http.ResponseWriter, req *http.Request) {
+		if _, ok := session.IdentityFromContext(req.Context()); ok {
+			htmx.Redirect(w, req, "/")
+			return
+		}
+		pd := htmx.NewPageData(req, "Create account", authFormData{})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/register.html", pd)
+	}, api.WithName("web.register.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/register", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		email := strings.TrimSpace(req.PostForm.Get("email"))
+		password := req.PostForm.Get("password")
+
+		res, err := s.flows.Register(req.Context(), email, password, nil, false, session.IssueOptions{
+			UserAgent: req.UserAgent(),
+		})
+		if err != nil {
+			pd := htmx.NewPageData(req, "Create account", authFormData{Email: email})
+			switch {
+			case errors.Is(err, identity.ErrDuplicateIdentifier):
+				pd.Errors = htmx.FormErrors{
+					Detail: "An account with that email already exists.",
+					Status: http.StatusUnprocessableEntity,
+					Fields: map[string][]string{"email": {"already registered"}},
+				}
+			case errors.Is(err, flow.ErrWeakPassword):
+				pd.Errors = htmx.FormErrors{
+					Detail: "Please choose a stronger password (at least 8 characters).",
+					Status: http.StatusUnprocessableEntity,
+					Fields: map[string][]string{"password": {"must be at least 8 characters"}},
+				}
+			default:
+				pd.Errors = htmx.FormErrors{
+					Detail: "Please provide a valid email and password.",
+					Status: http.StatusUnprocessableEntity,
+				}
+			}
+			_ = renderer.RenderPage(w, req, http.StatusUnprocessableEntity, "pages/register.html", pd)
+			return
+		}
+		s.sessions.SetBrowserCookies(w, res.Session)
+		htmx.Redirect(w, req, "/")
+	}, api.WithName("web.register.submit")); err != nil {
+		return err
+	}
+
+	// 5. Authenticated Customer Routes (Slot Hold Checkout, Bookings, Packages)
+	authed := web.Group("", htmx.RequireAuth("/login"))
+
+	if err := authed.HandleFunc(http.MethodPost, "/logout", func(w http.ResponseWriter, req *http.Request) {
+		if sess, ok := session.SessionFromContext(req.Context()); ok && sess != nil && sess.ID != "" {
+			_ = s.sessions.Revoke(req.Context(), sess.ID)
+		}
+		s.sessions.ClearBrowserCookies(w)
+		htmx.Redirect(w, req, "/")
+	}, api.WithName("web.logout")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodGet, "/book", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		q := req.URL.Query()
+		svcSlug := strings.TrimSpace(q.Get("service_slug"))
+		provID := strings.TrimSpace(q.Get("provider_id"))
+		startRaw := strings.TrimSpace(q.Get("start_at"))
+		holdID := strings.TrimSpace(q.Get("hold_id"))
+
+		svc, err := s.GetServiceBySlug(req.Context(), svcSlug)
+		if err != nil {
+			htmx.Redirect(w, req, "/")
+			return
+		}
+		prov, err := s.GetProvider(req.Context(), provID)
+		if err != nil {
+			htmx.Redirect(w, req, "/services/"+svc.Slug)
+			return
+		}
+		startAt, parseErr := time.Parse(time.RFC3339, startRaw)
+		if parseErr != nil {
+			htmx.Redirect(w, req, "/services/"+svc.Slug)
+			return
+		}
+
+		var expiresStr string
+		if holdID == "" {
+			if h, hErr := s.AcquireSlotHold(req.Context(), actor, svc.ID, prov.ID, startAt, q["addon_ids"]); hErr == nil {
+				holdID = h.HoldID
+				expiresStr = h.ExpiresAt.UTC().Format(time.RFC3339)
+			}
+		} else if h, hErr := s.holdsMgr.Get(req.Context(), holdID); hErr == nil {
+			expiresStr = h.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+
+		credits, _ := s.ListCustomerCredits(req.Context(), actor.ID)
+		loc, _ := time.LoadLocation(prov.Timezone)
+		localStart := startAt.UTC().Format(time.RFC3339)
+		if loc != nil {
+			localStart = startAt.In(loc).Format("Mon, Jan 2, 2006 at 3:04 PM MST")
+		}
+
+		pd := htmx.NewPageData(req, "Complete Booking", bookCheckoutPageData{
+			Service:       svc,
+			Provider:      prov,
+			StartAt:       startAt.UTC().Format(time.RFC3339),
+			LocalStart:    localStart,
+			HoldID:        holdID,
+			HoldExpiresAt: expiresStr,
+			AddonIDs:      q["addon_ids"],
+			PaymentToken:  payments.DevTokenOK,
+			Credits:       credits,
+			IsDevGateway:  s.gateway.Name() == payments.DevProviderName,
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/book.html", pd)
+	}, api.WithName("web.book.page")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodPost, "/book", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		actor, _ := session.IdentityFromContext(req.Context())
+		in := CreateBookingInput{
+			ServiceSlug:    strings.TrimSpace(req.PostForm.Get("service_slug")),
+			ProviderID:     strings.TrimSpace(req.PostForm.Get("provider_id")),
+			StartAt:        strings.TrimSpace(req.PostForm.Get("start_at")),
+			AddonIDs:       req.PostForm["addon_ids"],
+			HoldID:         strings.TrimSpace(req.PostForm.Get("hold_id")),
+			PayDepositOnly: req.PostForm.Get("pay_deposit_only") == "1" || req.PostForm.Get("pay_deposit_only") == "true",
+			UseCreditID:    strings.TrimSpace(req.PostForm.Get("use_credit_id")),
+			PaymentToken:   strings.TrimSpace(req.PostForm.Get("payment_token")),
+			CustomerName:   strings.TrimSpace(req.PostForm.Get("customer_name")),
+			Notes:          strings.TrimSpace(req.PostForm.Get("notes")),
+		}
+
+		res, err := s.CreateBooking(req.Context(), actor, in)
+		if err != nil {
+			svc, _ := s.GetServiceBySlug(req.Context(), in.ServiceSlug)
+			prov, _ := s.GetProvider(req.Context(), in.ProviderID)
+			credits, _ := s.ListCustomerCredits(req.Context(), actor.ID)
+			pd := htmx.NewPageData(req, "Complete Booking", bookCheckoutPageData{
+				Service:        svc,
+				Provider:       prov,
+				StartAt:        in.StartAt,
+				LocalStart:     in.StartAt,
+				HoldID:         in.HoldID,
+				AddonIDs:       in.AddonIDs,
+				PayDepositOnly: in.PayDepositOnly,
+				UseCreditID:    in.UseCreditID,
+				CustomerName:   in.CustomerName,
+				Notes:          in.Notes,
+				PaymentToken:   in.PaymentToken,
+				Credits:        credits,
+				IsDevGateway:   s.gateway.Name() == payments.DevProviderName,
+			})
+			pd.Errors = htmx.ExtractFormErrors(err)
+			if htmx.IsHTMX(req) {
+				_ = renderer.RenderValidationError(w, req, "partials/book_form.html", "book_form", pd, err)
+				return
+			}
+			_ = renderer.RenderPage(w, req, htmx.ValidationStatus(err), "pages/book.html", pd)
+			return
+		}
+
+		htmx.Redirect(w, req, "/bookings/"+res.Booking.ID)
+	}, api.WithName("web.book.submit")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodPost, "/packages/{slug}/purchase", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		actor, _ := session.IdentityFromContext(req.Context())
+		tok := strings.TrimSpace(req.PostForm.Get("payment_token"))
+		if tok == "" {
+			tok = payments.DevTokenOK
+		}
+		if _, err := s.PurchasePackage(req.Context(), actor, req.PathValue("slug"), tok); err != nil {
+			http.Error(w, err.Error(), htmx.ValidationStatus(err))
+			return
+		}
+		htmx.Redirect(w, req, "/bookings")
+	}, api.WithName("web.packages.purchase")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodGet, "/bookings", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		bookings, err := s.ListCustomerBookings(req.Context(), actor.ID)
+		if err != nil {
+			http.Error(w, "failed to load bookings", http.StatusInternalServerError)
+			return
+		}
+		credits, _ := s.ListCustomerCredits(req.Context(), actor.ID)
+		pd := htmx.NewPageData(req, "My Bookings", bookingsPageData{
+			Bookings: bookings,
+			Credits:  credits,
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/bookings.html", pd)
+	}, api.WithName("web.bookings.index")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodGet, "/bookings/{id}", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		bkg, err := s.GetBookingForActor(req.Context(), req.PathValue("id"), actor)
+		if err != nil {
+			var prob *api.Problem
+			if errors.As(err, &prob) {
+				http.Error(w, prob.Detail, prob.Status)
+				return
+			}
+			http.NotFound(w, req)
+			return
+		}
+		providers, _ := s.ListProviders(req.Context())
+		pd := htmx.NewPageData(req, "Booking "+bkg.BookingNumber, bookingDetailPageData{
+			Booking:      bkg,
+			Providers:    providers,
+			RescheduleAt: bkg.StartAt.Add(24 * time.Hour).Format(time.RFC3339),
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/booking_detail.html", pd)
+	}, api.WithName("web.bookings.detail")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodPost, "/bookings/{id}/reschedule", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		actor, _ := session.IdentityFromContext(req.Context())
+		bkgID := req.PathValue("id")
+		updated, err := s.RescheduleBooking(req.Context(), bkgID, actor, RescheduleBookingInput{
+			ProviderID: strings.TrimSpace(req.PostForm.Get("provider_id")),
+			StartAt:    strings.TrimSpace(req.PostForm.Get("start_at")),
+		})
+		if err != nil {
+			var prob *api.Problem
+			if errors.As(err, &prob) && prob.Status == http.StatusForbidden {
+				http.Error(w, prob.Detail, http.StatusForbidden)
+				return
+			}
+			bkg, _ := s.GetBookingForActor(req.Context(), bkgID, actor)
+			providers, _ := s.ListProviders(req.Context())
+			pd := htmx.NewPageData(req, "Booking "+bkg.BookingNumber, bookingDetailPageData{
+				Booking:      bkg,
+				Providers:    providers,
+				RescheduleAt: req.PostForm.Get("start_at"),
+			})
+			pd.Errors = htmx.ExtractFormErrors(err)
+			_ = renderer.RenderPage(w, req, htmx.ValidationStatus(err), "pages/booking_detail.html", pd)
+			return
+		}
+		htmx.Redirect(w, req, "/bookings/"+updated.ID)
+	}, api.WithName("web.bookings.reschedule")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodPost, "/bookings/{id}/cancel", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		bkgID := req.PathValue("id")
+		res, err := s.CancelBooking(req.Context(), bkgID, actor)
+		if err != nil {
+			var prob *api.Problem
+			if errors.As(err, &prob) {
+				http.Error(w, prob.Detail, prob.Status)
+				return
+			}
+			http.Error(w, "failed to cancel booking", http.StatusInternalServerError)
+			return
+		}
+		htmx.Redirect(w, req, "/bookings/"+res.Booking.ID)
+	}, api.WithName("web.bookings.cancel")); err != nil {
+		return err
+	}
+
+	// 6. Staff Schedule Portal (strictly guarded by perm.Require("booking.manage"))
+	staff := web.Group("/staff", perm.Require(s.perms, permBookingManage))
+
+	if err := staff.HandleFunc(http.MethodGet, "/schedule", func(w http.ResponseWriter, req *http.Request) {
+		q := req.URL.Query()
+		filter := StaffBookingsFilter{
+			ProviderID: strings.TrimSpace(q.Get("provider_id")),
+			Status:     strings.TrimSpace(q.Get("status")),
+			Date:       strings.TrimSpace(q.Get("date")),
+		}
+		bookings, err := s.ListStaffBookings(req.Context(), filter)
+		if err != nil {
+			http.Error(w, "failed to load staff schedule", http.StatusInternalServerError)
+			return
+		}
+		providers, _ := s.ListProviders(req.Context())
+		pd := htmx.NewPageData(req, "Staff Schedule", staffSchedulePageData{
+			Bookings:   bookings,
+			Providers:  providers,
+			FilterDate: filter.Date,
+			FilterProv: filter.ProviderID,
+			FilterStat: filter.Status,
+		})
+		if htmx.IsHTMX(req) {
+			_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/staff_schedule_table.html", "staff_schedule_table", pd)
+			return
+		}
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/staff_schedule.html", pd)
+	}, api.WithName("web.staff.schedule")); err != nil {
+		return err
+	}
+
+	if err := staff.HandleFunc(http.MethodPost, "/bookings/{id}/status", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		nextStatus := strings.TrimSpace(req.PostForm.Get("status"))
+		if _, err := s.UpdateBookingStatusStaff(req.Context(), req.PathValue("id"), nextStatus); err != nil {
+			http.Error(w, err.Error(), htmx.ValidationStatus(err))
+			return
+		}
+		if htmx.IsHTMX(req) {
+			bookings, _ := s.ListStaffBookings(req.Context(), StaffBookingsFilter{})
+			providers, _ := s.ListProviders(req.Context())
+			_ = htmx.SetTriggerDetail(w, map[string]any{
+				"butterfly:toast": map[string]string{
+					"level":   "success",
+					"message": fmt.Sprintf("Booking marked %s", nextStatus),
+				},
+			})
+			pd := htmx.NewPageData(req, "Staff Schedule", staffSchedulePageData{
+				Bookings:  bookings,
+				Providers: providers,
+			})
+			_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/staff_schedule_table.html", "staff_schedule_table", pd)
+			return
+		}
+		htmx.Redirect(w, req, "/staff/schedule")
+	}, api.WithName("web.staff.bookings.status")); err != nil {
+		return err
+	}
+
+	if err := staff.HandleFunc(http.MethodPost, "/providers/{id}/overrides", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		dateStr := strings.TrimSpace(req.PostForm.Get("date"))
+		note := strings.TrimSpace(req.PostForm.Get("note"))
+		if _, err := s.AddProviderDateOverride(req.Context(), req.PathValue("id"), scheduling.DateOverride{
+			Date:      dateStr,
+			Available: false,
+		}, note); err != nil {
+			http.Error(w, err.Error(), htmx.ValidationStatus(err))
+			return
+		}
+		htmx.Redirect(w, req, "/staff/schedule?"+url.Values{"date": {dateStr}}.Encode())
+	}, api.WithName("web.staff.providers.override")); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func pickProvider(providers []Provider, wanted string) Provider {
+	if len(providers) == 0 {
+		return Provider{}
+	}
+	wanted = strings.TrimSpace(wanted)
+	if wanted != "" {
+		for _, p := range providers {
+			if p.ID == wanted || p.Slug == wanted {
+				return p
+			}
+		}
+	}
+	return providers[0]
+}
+
+func normalizeViewMode(v string) string {
+	if strings.EqualFold(strings.TrimSpace(v), "week") {
+		return "week"
+	}
+	return "day"
+}
+
+func resolveDateWindow(now time.Time, dateParam, viewMode, tz string) (string, time.Time, time.Time) {
+	loc, err := time.LoadLocation(strings.TrimSpace(tz))
+	if err != nil || loc == nil {
+		loc = time.UTC
+	}
+	day := now.In(loc).AddDate(0, 0, 1) // default tomorrow so full day of slots is visible
+	if parsed, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(dateParam), loc); err == nil {
+		day = parsed
+	}
+	startLocal := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, loc)
+	days := 1
+	if viewMode == "week" {
+		days = 7
+	}
+	endLocal := startLocal.AddDate(0, 0, days)
+	return startLocal.Format("2006-01-02"), startLocal.UTC(), endLocal.UTC()
+}

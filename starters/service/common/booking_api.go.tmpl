@@ -1,0 +1,491 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/auth/perm"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/commerce/scheduling"
+)
+
+// HealthResponse is returned by GET /healthz.
+type HealthResponse struct {
+	Status string `json:"status"`
+}
+
+// ListServicesRequest holds query params for GET /api/v1/services.
+type ListServicesRequest struct {
+	Query string `query:"q"`
+}
+
+// ListServicesResponse wraps active services.
+type ListServicesResponse struct {
+	Items []Service `json:"items"`
+}
+
+// ServiceSlugRequest holds the path slug for GET /api/v1/services/{slug}.
+type ServiceSlugRequest struct {
+	Slug string `path:"slug" validate:"required"`
+}
+
+// ListProvidersResponse wraps active providers.
+type ListProvidersResponse struct {
+	Items []Provider `json:"items"`
+}
+
+// ListSlotsRequest holds query params for GET /api/v1/slots.
+type ListSlotsRequest struct {
+	ServiceSlug string `query:"service_slug"`
+	ServiceID   string `query:"service_id"`
+	ProviderID  string `query:"provider_id" validate:"required"`
+	From        string `query:"from"`
+	To          string `query:"to"`
+	AddonIDs    string `query:"addon_ids"` // optional comma-separated addon IDs
+}
+
+// ListSlotsResponse wraps live bookable slots.
+type ListSlotsResponse struct {
+	Items []scheduling.Slot `json:"items"`
+}
+
+// AcquireSlotHoldRequest acquires a short-lived checkout hold for a slot.
+type AcquireSlotHoldRequest struct {
+	ServiceSlug string   `json:"service_slug,omitempty"`
+	ServiceID   string   `json:"service_id,omitempty"`
+	ProviderID  string   `json:"provider_id" validate:"required"`
+	StartAt     string   `json:"start_at" validate:"required"`
+	AddonIDs    []string `json:"addon_ids,omitempty"`
+}
+
+// ListPackagesResponse wraps active prepaid packages.
+type ListPackagesResponse struct {
+	Items []Package `json:"items"`
+}
+
+// PurchasePackageRequest buys a prepaid session package.
+type PurchasePackageRequest struct {
+	Slug         string `path:"slug" validate:"required"`
+	PaymentToken string `json:"payment_token" validate:"required"`
+}
+
+// ListCreditsResponse wraps customer prepaid credits.
+type ListCreditsResponse struct {
+	Items []CustomerCredit `json:"items"`
+}
+
+// ListBookingsResponse wraps customer or staff bookings.
+type ListBookingsResponse struct {
+	Items []Booking `json:"items"`
+}
+
+// BookingIDRequest holds the booking ID path parameter.
+type BookingIDRequest struct {
+	ID string `path:"id" validate:"required"`
+}
+
+// RescheduleBookingRequest combines path booking ID and new time/provider.
+type RescheduleBookingRequest struct {
+	ID         string `path:"id" validate:"required"`
+	ProviderID string `json:"provider_id,omitempty"`
+	StartAt    string `json:"start_at" validate:"required"`
+}
+
+// StaffListBookingsRequest holds optional staff schedule filters.
+type StaffListBookingsRequest struct {
+	ProviderID string `query:"provider_id"`
+	Status     string `query:"status"`
+	Date       string `query:"date"`
+}
+
+// StaffUpdateBookingStatusRequest updates a booking's attendance status.
+type StaffUpdateBookingStatusRequest struct {
+	ID     string `path:"id" validate:"required"`
+	Status string `json:"status" validate:"required,oneof=confirmed checked_in completed no_show canceled"`
+}
+
+// StaffReplaceAvailabilityRequest replaces weekly availability rules for a provider.
+type StaffReplaceAvailabilityRequest struct {
+	ID    string                  `path:"id" validate:"required"`
+	Rules []scheduling.WeeklyRule `json:"rules" validate:"required"`
+}
+
+// StaffAddOverrideRequest adds a blackout or custom-hours date override.
+type StaffAddOverrideRequest struct {
+	ID          string `path:"id" validate:"required"`
+	Date        string `json:"date" validate:"required"`
+	Available   bool   `json:"available"`
+	StartMinute int    `json:"start_minute"`
+	EndMinute   int    `json:"end_minute"`
+	Note        string `json:"note,omitempty" validate:"max=200"`
+}
+
+// RegisterRoutes mounts /healthz, the pure headless /api/v1/* booking JSON API
+// (with RBAC-protected /api/v1/staff/* routes), and optional HTMX routes.
+func (s *ServiceApp) RegisterRoutes(r *api.Router) error {
+	if err := api.Get(r, "/healthz", func(context.Context, api.Empty) (HealthResponse, error) {
+		return HealthResponse{Status: "ok"}, nil
+	},
+		api.WithName("healthz"),
+		api.WithSummary("Liveness and readiness probe"),
+		api.WithTags("system"),
+	); err != nil {
+		return err
+	}
+
+	v1 := r.Group("/api/v1")
+
+	// Public catalog, providers, packages, and live slot availability.
+	if err := api.Get(v1, "/services", s.handleListServicesAPI,
+		api.WithName("services.list"),
+		api.WithSummary("List active bookable services and add-ons"),
+		api.WithTags("catalog"),
+	); err != nil {
+		return err
+	}
+	if err := api.Get(v1, "/services/{slug}", s.handleGetServiceAPI,
+		api.WithName("services.get"),
+		api.WithSummary("Retrieve a single service and its add-ons by slug"),
+		api.WithTags("catalog"),
+	); err != nil {
+		return err
+	}
+	if err := api.Get(v1, "/providers", s.handleListProvidersAPI,
+		api.WithName("providers.list"),
+		api.WithSummary("List active staff providers and weekly availability"),
+		api.WithTags("catalog"),
+	); err != nil {
+		return err
+	}
+	if err := api.Get(v1, "/slots", s.handleListSlotsAPI,
+		api.WithName("slots.list"),
+		api.WithSummary("Compute DST-safe live bookable slots for a service and provider"),
+		api.WithTags("scheduling"),
+	); err != nil {
+		return err
+	}
+	if err := api.Get(v1, "/packages", s.handleListPackagesAPI,
+		api.WithName("packages.list"),
+		api.WithSummary("List active prepaid session packages"),
+		api.WithTags("packages"),
+	); err != nil {
+		return err
+	}
+
+	// Payment provider webhooks verify raw body signatures directly.
+	if err := v1.HandleFunc(http.MethodPost, "/payments/webhook/{provider}", s.handlePaymentWebhookAPI,
+		api.WithName("payments.webhook"),
+		api.WithSummary("Receive signed, idempotent payment provider webhook events"),
+		api.WithTags("payments"),
+	); err != nil {
+		return err
+	}
+
+	// Authenticated customer endpoints with strict owner-or-staff BOLA enforcement.
+	authed := v1.Group("", session.RequireAuth())
+	if err := api.Post(authed, "/slots/hold", s.handleAcquireSlotHoldAPI,
+		api.WithName("slots.hold"),
+		api.WithSummary("Acquire a short-lived checkout hold on a bookable slot"),
+		api.WithTags("scheduling"),
+		api.WithStatus(http.StatusCreated),
+	); err != nil {
+		return err
+	}
+	if err := api.Get(authed, "/bookings", s.handleListBookingsAPI,
+		api.WithName("bookings.list"),
+		api.WithSummary("List the authenticated customer's bookings"),
+		api.WithTags("bookings"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(authed, "/bookings", s.handleCreateBookingAPI,
+		api.WithName("bookings.create"),
+		api.WithSummary("Book a slot with atomic conflict exclusion, payment, or package credit redemption"),
+		api.WithTags("bookings"),
+		api.WithStatus(http.StatusCreated),
+	); err != nil {
+		return err
+	}
+	if err := api.Get(authed, "/bookings/{id}", s.handleGetBookingAPI,
+		api.WithName("bookings.get"),
+		api.WithSummary("Retrieve a booking by ID (owner or booking.manage staff only)"),
+		api.WithTags("bookings"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(authed, "/bookings/{id}/reschedule", s.handleRescheduleBookingAPI,
+		api.WithName("bookings.reschedule"),
+		api.WithSummary("Reschedule a booking to a new available slot (owner or booking.manage staff only)"),
+		api.WithTags("bookings"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(authed, "/bookings/{id}/cancel", s.handleCancelBookingAPI,
+		api.WithName("bookings.cancel"),
+		api.WithSummary("Cancel a booking with policy-based fee/refund or credit restoration"),
+		api.WithTags("bookings"),
+	); err != nil {
+		return err
+	}
+	if err := api.Get(authed, "/credits", s.handleListCreditsAPI,
+		api.WithName("credits.list"),
+		api.WithSummary("List the authenticated customer's prepaid package credits"),
+		api.WithTags("packages"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(authed, "/packages/{slug}/purchase", s.handlePurchasePackageAPI,
+		api.WithName("packages.purchase"),
+		api.WithSummary("Purchase a prepaid multi-session package"),
+		api.WithTags("packages"),
+		api.WithStatus(http.StatusCreated),
+	); err != nil {
+		return err
+	}
+
+	// Staff schedule endpoints guarded by auth/perm RBAC (booking.manage).
+	staff := v1.Group("/staff", perm.Require(s.perms, permBookingManage))
+	if err := api.Get(staff, "/bookings", s.handleStaffListBookingsAPI,
+		api.WithName("staff.bookings.list"),
+		api.WithSummary("List bookings across providers for staff schedule management"),
+		api.WithTags("staff"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(staff, "/bookings/{id}/status", s.handleStaffUpdateBookingStatusAPI,
+		api.WithName("staff.bookings.status"),
+		api.WithSummary("Check in, complete, mark no-show, or cancel a booking"),
+		api.WithTags("staff"),
+	); err != nil {
+		return err
+	}
+	if err := api.Put(staff, "/providers/{id}/availability", s.handleStaffReplaceAvailabilityAPI,
+		api.WithName("staff.providers.availability"),
+		api.WithSummary("Replace a provider's weekly availability rules"),
+		api.WithTags("staff"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(staff, "/providers/{id}/overrides", s.handleStaffAddOverrideAPI,
+		api.WithName("staff.providers.overrides.add"),
+		api.WithSummary("Add a date blackout or custom-hours override for a provider"),
+		api.WithTags("staff"),
+		api.WithStatus(http.StatusCreated),
+	); err != nil {
+		return err
+	}
+
+	return s.registerWebRoutes(r)
+}
+
+func (s *ServiceApp) handleListServicesAPI(ctx context.Context, req ListServicesRequest) (ListServicesResponse, error) {
+	items, err := s.ListServices(ctx, req.Query)
+	if err != nil {
+		return ListServicesResponse{}, err
+	}
+	return ListServicesResponse{Items: items}, nil
+}
+
+func (s *ServiceApp) handleGetServiceAPI(ctx context.Context, req ServiceSlugRequest) (Service, error) {
+	return s.GetServiceBySlug(ctx, req.Slug)
+}
+
+func (s *ServiceApp) handleListProvidersAPI(ctx context.Context, _ api.Empty) (ListProvidersResponse, error) {
+	items, err := s.ListProviders(ctx)
+	if err != nil {
+		return ListProvidersResponse{}, err
+	}
+	return ListProvidersResponse{Items: items}, nil
+}
+
+func (s *ServiceApp) handleListSlotsAPI(ctx context.Context, req ListSlotsRequest) (ListSlotsResponse, error) {
+	var from, to time.Time
+	var err error
+	if raw := strings.TrimSpace(req.From); raw != "" {
+		from, err = parseFlexibleTime(raw, false)
+		if err != nil {
+			return ListSlotsResponse{}, api.UnprocessableEntity("invalid from parameter", map[string][]string{"from": {err.Error()}})
+		}
+	}
+	if raw := strings.TrimSpace(req.To); raw != "" {
+		to, err = parseFlexibleTime(raw, true)
+		if err != nil {
+			return ListSlotsResponse{}, api.UnprocessableEntity("invalid to parameter", map[string][]string{"to": {err.Error()}})
+		}
+	}
+	var addonIDs []string
+	if raw := strings.TrimSpace(req.AddonIDs); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				addonIDs = append(addonIDs, trimmed)
+			}
+		}
+	}
+
+	slots, err := s.ListAvailableSlots(ctx, SlotQueryInput{
+		ServiceSlug: req.ServiceSlug,
+		ServiceID:   req.ServiceID,
+		ProviderID:  req.ProviderID,
+		AddonIDs:    addonIDs,
+		From:        from,
+		To:          to,
+	})
+	if err != nil {
+		return ListSlotsResponse{}, err
+	}
+	return ListSlotsResponse{Items: slots}, nil
+}
+
+func (s *ServiceApp) handleAcquireSlotHoldAPI(ctx context.Context, req AcquireSlotHoldRequest) (SlotHold, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return SlotHold{}, api.Unauthorized("authentication is required")
+	}
+	startAt, err := time.Parse(time.RFC3339, strings.TrimSpace(req.StartAt))
+	if err != nil {
+		return SlotHold{}, api.UnprocessableEntity("invalid start_at timestamp", map[string][]string{"start_at": {"must be RFC3339"}})
+	}
+	svcRef := strings.TrimSpace(req.ServiceID)
+	if svcRef == "" {
+		svcRef = strings.TrimSpace(req.ServiceSlug)
+	}
+	return s.AcquireSlotHold(ctx, actor, svcRef, req.ProviderID, startAt, req.AddonIDs)
+}
+
+func (s *ServiceApp) handleListPackagesAPI(ctx context.Context, _ api.Empty) (ListPackagesResponse, error) {
+	items, err := s.ListPackages(ctx)
+	if err != nil {
+		return ListPackagesResponse{}, err
+	}
+	return ListPackagesResponse{Items: items}, nil
+}
+
+func (s *ServiceApp) handlePurchasePackageAPI(ctx context.Context, req PurchasePackageRequest) (CustomerCredit, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return CustomerCredit{}, api.Unauthorized("authentication is required")
+	}
+	return s.PurchasePackage(ctx, actor, req.Slug, req.PaymentToken)
+}
+
+func (s *ServiceApp) handleListCreditsAPI(ctx context.Context, _ api.Empty) (ListCreditsResponse, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return ListCreditsResponse{}, api.Unauthorized("authentication is required")
+	}
+	items, err := s.ListCustomerCredits(ctx, actor.ID)
+	if err != nil {
+		return ListCreditsResponse{}, err
+	}
+	return ListCreditsResponse{Items: items}, nil
+}
+
+func (s *ServiceApp) handleListBookingsAPI(ctx context.Context, _ api.Empty) (ListBookingsResponse, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return ListBookingsResponse{}, api.Unauthorized("authentication is required")
+	}
+	items, err := s.ListCustomerBookings(ctx, actor.ID)
+	if err != nil {
+		return ListBookingsResponse{}, err
+	}
+	return ListBookingsResponse{Items: items}, nil
+}
+
+func (s *ServiceApp) handleCreateBookingAPI(ctx context.Context, req CreateBookingInput) (CreateBookingResult, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return CreateBookingResult{}, api.Unauthorized("authentication is required")
+	}
+	return s.CreateBooking(ctx, actor, req)
+}
+
+func (s *ServiceApp) handleGetBookingAPI(ctx context.Context, req BookingIDRequest) (Booking, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return Booking{}, api.Unauthorized("authentication is required")
+	}
+	return s.GetBookingForActor(ctx, req.ID, actor)
+}
+
+func (s *ServiceApp) handleRescheduleBookingAPI(ctx context.Context, req RescheduleBookingRequest) (Booking, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return Booking{}, api.Unauthorized("authentication is required")
+	}
+	return s.RescheduleBooking(ctx, req.ID, actor, RescheduleBookingInput{
+		ProviderID: req.ProviderID,
+		StartAt:    req.StartAt,
+	})
+}
+
+func (s *ServiceApp) handleCancelBookingAPI(ctx context.Context, req BookingIDRequest) (CancelBookingResult, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return CancelBookingResult{}, api.Unauthorized("authentication is required")
+	}
+	return s.CancelBooking(ctx, req.ID, actor)
+}
+
+func (s *ServiceApp) handlePaymentWebhookAPI(w http.ResponseWriter, r *http.Request) {
+	provider := r.PathValue("provider")
+	ev, processed, err := s.HandlePaymentWebhook(r.Context(), provider, r)
+	if err != nil {
+		api.WriteError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"received":  true,
+		"event_id":  ev.ID,
+		"type":      ev.Type,
+		"processed": processed,
+	})
+}
+
+func (s *ServiceApp) handleStaffListBookingsAPI(ctx context.Context, req StaffListBookingsRequest) (ListBookingsResponse, error) {
+	items, err := s.ListStaffBookings(ctx, StaffBookingsFilter{
+		ProviderID: req.ProviderID,
+		Status:     req.Status,
+		Date:       req.Date,
+	})
+	if err != nil {
+		return ListBookingsResponse{}, err
+	}
+	return ListBookingsResponse{Items: items}, nil
+}
+
+func (s *ServiceApp) handleStaffUpdateBookingStatusAPI(ctx context.Context, req StaffUpdateBookingStatusRequest) (Booking, error) {
+	return s.UpdateBookingStatusStaff(ctx, req.ID, req.Status)
+}
+
+func (s *ServiceApp) handleStaffReplaceAvailabilityAPI(ctx context.Context, req StaffReplaceAvailabilityRequest) (Provider, error) {
+	return s.ReplaceProviderWeeklyRules(ctx, req.ID, req.Rules)
+}
+
+func (s *ServiceApp) handleStaffAddOverrideAPI(ctx context.Context, req StaffAddOverrideRequest) (ProviderDateOverride, error) {
+	return s.AddProviderDateOverride(ctx, req.ID, scheduling.DateOverride{
+		Date:        req.Date,
+		Available:   req.Available,
+		StartMinute: req.StartMinute,
+		EndMinute:   req.EndMinute,
+	}, req.Note)
+}
+
+func parseFlexibleTime(raw string, endOfDay bool) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC(), nil
+	}
+	if d, err := time.Parse("2006-01-02", raw); err == nil {
+		if endOfDay {
+			return d.UTC().Add(24 * time.Hour), nil
+		}
+		return d.UTC(), nil
+	}
+	return time.Time{}, api.BadRequest("expected RFC3339 or YYYY-MM-DD")
+}

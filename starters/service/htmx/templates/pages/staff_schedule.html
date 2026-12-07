@@ -1,0 +1,43 @@
+{{ define "content" }}
+<div class="bf-container">
+  <h1>Staff Schedule Portal</h1>
+
+  <form class="bf-card bf-row" method="get" action="/staff/schedule" hx-get="/staff/schedule" hx-target="#staff-schedule-table" hx-swap="outerHTML">
+    <div class="bf-field" style="margin-bottom: 0; flex: 1;">
+      <label for="provider_id">Provider</label>
+      <select id="provider_id" name="provider_id" class="bf-select">
+        <option value="">All providers</option>
+        {{ range .Data.Providers }}
+          <option value="{{ .ID }}" {{ if eq .ID $.Data.FilterProv }}selected{{ end }}>{{ .Name }}</option>
+        {{ end }}
+      </select>
+    </div>
+    <div class="bf-field" style="margin-bottom: 0; flex: 1;">
+      <label for="date">Date</label>
+      <input id="date" type="date" name="date" value="{{ .Data.FilterDate }}" class="bf-input">
+    </div>
+    <button type="submit" class="bf-btn" style="align-self: flex-end;">Filter</button>
+  </form>
+
+  {{ template "staff_schedule_table" . }}
+
+  {{ if .Data.Providers }}
+    <div class="bf-card">
+      <h2 style="margin-top: 0;">Add Blackout Date</h2>
+      {{ $first := index .Data.Providers 0 }}
+      <form method="post" action="/staff/providers/{{ $first.ID }}/overrides" class="bf-row">
+        {{ csrfField .CSRFToken }}
+        <div class="bf-field" style="margin-bottom: 0; flex: 1;">
+          <label for="blackout_date">Date (YYYY-MM-DD)</label>
+          <input id="blackout_date" type="date" name="date" class="bf-input" required>
+        </div>
+        <div class="bf-field" style="margin-bottom: 0; flex: 1;">
+          <label for="blackout_note">Reason</label>
+          <input id="blackout_note" name="note" class="bf-input" placeholder="Holiday / PTO">
+        </div>
+        <button type="submit" class="bf-btn bf-btn-secondary" style="align-self: flex-end;">Block Date</button>
+      </form>
+    </div>
+  {{ end }}
+</div>
+{{ end }}

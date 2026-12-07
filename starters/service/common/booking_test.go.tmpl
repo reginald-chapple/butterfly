@@ -1,0 +1,472 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/hash"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/perm"
+	"[[ .ButterflyModule ]]/checks"
+	"[[ .ButterflyModule ]]/commerce/money"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/commerce/scheduling"
+	"[[ .ButterflyModule ]]/config"
+	"[[ .ButterflyModule ]]/mail"
+	"[[ .ButterflyModule ]]/tasks"
+	"[[ .ButterflyModule ]]/testkit"
+)
+
+type testServiceEnv struct {
+	ta      *testkit.TestApp
+	svc     *ServiceApp
+	devGW   *payments.DevGateway
+	mailMem *mail.MemoryBackend
+	taskMgr *tasks.Manager
+	clockMu *sync.Mutex
+	now     *time.Time
+}
+
+func (e *testServiceEnv) setNow(t time.Time) {
+	e.clockMu.Lock()
+	*e.now = t.UTC()
+	e.clockMu.Unlock()
+}
+
+func newTestServiceApp(t *testing.T, baseNow time.Time, extraOpts ...testkit.Option) *testServiceEnv {
+	t.Helper()
+
+	if baseNow.IsZero() {
+		baseNow = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	}
+	var clockMu sync.Mutex
+	curNow := baseNow.UTC()
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	devGW, err := payments.NewDevGateway(payments.WithDevWebhookSecret("test-svc-dev-webhook-secret-32bytes"))
+	require.NoError(t, err)
+
+	mailMem := mail.NewMemoryBackend()
+	svcApp := NewServiceApp(WithGateway(devGW), WithClock(clock))
+
+	opts := []testkit.Option{
+		testkit.WithApps(AppModules(
+			svcApp,
+			[]mail.AppOption{mail.WithBackend(mailMem), mail.WithFrom("bookings@example.com")},
+			auth.WithArgon2Config(hash.TestArgon2Config()),
+		)...),
+		testkit.WithConfig(func(c *config.Config) {
+			c.Tasks.RunWorkers = false
+		}),
+	}
+	opts = append(opts, extraOpts...)
+
+	ta := testkit.NewTestApp(t, opts...)
+
+	flows, ok := app.Resolve[*flow.Service](ta.Engine())
+	require.True(t, ok)
+	ids, ok := app.Resolve[*identity.Store](ta.Engine())
+	require.True(t, ok)
+	perms, ok := app.Resolve[*perm.Service](ta.Engine())
+	require.True(t, ok)
+	require.NoError(t, svcApp.SeedDemoData(t.Context(), flows, ids, perms))
+
+	taskMgr, ok := app.Resolve[*tasks.Manager](ta.Engine())
+	require.True(t, ok)
+
+	return &testServiceEnv{
+		ta:      ta,
+		svc:     svcApp,
+		devGW:   devGW,
+		mailMem: mailMem,
+		taskMgr: taskMgr,
+		clockMu: &clockMu,
+		now:     &curNow,
+	}
+}
+
+func loginUserToken(t *testing.T, ta *testkit.TestApp, email, password string) string {
+	t.Helper()
+	type authResp struct {
+		SessionToken string `json:"session_token"`
+	}
+	res, resp := testkit.Post[authResp](t, ta.Client(), "/auth/login", map[string]any{
+		"email":    email,
+		"password": password,
+	})
+	resp.RequireStatus(t, http.StatusOK)
+	require.NotEmpty(t, res.SessionToken)
+	return res.SessionToken
+}
+
+func registerUserToken(t *testing.T, ta *testkit.TestApp, email, password string) string {
+	t.Helper()
+	type authResp struct {
+		SessionToken string `json:"session_token"`
+	}
+	res, resp := testkit.Post[authResp](t, ta.Client(), "/auth/register", map[string]any{
+		"email":    email,
+		"password": password,
+	})
+	resp.RequireStatus(t, http.StatusCreated)
+	require.NotEmpty(t, res.SessionToken)
+	return res.SessionToken
+}
+
+func TestConcurrentOverlappingBookingRejection(t *testing.T) {
+	t.Parallel()
+
+	// Use a real file-backed SQLite WAL database to exercise multi-goroutine locking.
+	dsn := filepath.Join(t.TempDir(), "service_race.sqlite")
+	baseNow := time.Date(2026, 6, 1, 8, 0, 0, 0, time.UTC) // Monday
+	env := newTestServiceApp(t, baseNow, testkit.WithConfig(func(c *config.Config) {
+		c.Database.Driver = "sqlite"
+		c.Database.DSN = dsn
+		c.Database.MaxOpenConns = 10
+		c.Database.MaxIdleConns = 5
+		c.Tasks.RunWorkers = false
+	}))
+
+	maya, err := env.svc.GetProvider(t.Context(), "maya-chen")
+	require.NoError(t, err)
+
+	// Tuesday 2026-06-02 10:00 America/New_York = 14:00 UTC (Maya works Mon-Sat 09:00-17:00 EDT).
+	slotStart := time.Date(2026, 6, 2, 14, 0, 0, 0, time.UTC)
+
+	const racers = 10
+	tokens := make([]string, racers)
+	for i := range racers {
+		tokens[i] = registerUserToken(t, env.ta, fmt.Sprintf("racer%d@example.com", i), "butterfly-race-pass")
+	}
+
+	startCh := make(chan struct{})
+	var (
+		wg        sync.WaitGroup
+		created   atomic.Int64
+		conflicts atomic.Int64
+		otherErr  atomic.Int64
+	)
+
+	// All 10 goroutines book overlapping 60-minute massages staggered by 5 minutes
+	// (every window overlaps every other window for Maya).
+	for i := range racers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			reqStart := slotStart.Add(time.Duration(idx*5) * time.Minute)
+			client := env.ta.Client().WithBearerToken(tokens[idx])
+			resp := client.Post(t, "/api/v1/bookings", map[string]any{
+				"service_slug":  "deep-tissue-massage",
+				"provider_id":   maya.ID,
+				"start_at":      reqStart.Format(time.RFC3339),
+				"payment_token": payments.DevTokenOK,
+			})
+			switch resp.StatusCode {
+			case http.StatusCreated:
+				created.Add(1)
+			case http.StatusConflict:
+				conflicts.Add(1)
+			default:
+				otherErr.Add(1)
+				t.Errorf("racer %d unexpected status %d: %s", idx, resp.StatusCode, string(resp.Body))
+			}
+		}(i)
+	}
+
+	close(startCh)
+	wg.Wait()
+
+	assert.Equal(t, int64(1), created.Load(), "exactly one concurrent booking must succeed")
+	assert.Equal(t, int64(racers-1), conflicts.Load(), "all 9 overlapping requests must receive 409 Conflict")
+	assert.Zero(t, otherErr.Load())
+}
+
+func TestDSTSlotGenerationAndBlackoutOverrides(t *testing.T) {
+	t.Parallel()
+
+	// Reference clock before Spring Forward Sunday 2026-03-08.
+	baseNow := time.Date(2026, 3, 7, 12, 0, 0, 0, time.UTC)
+	env := newTestServiceApp(t, baseNow)
+
+	maya, err := env.svc.GetProvider(t.Context(), "maya-chen")
+	require.NoError(t, err)
+	assert.Equal(t, "America/New_York", maya.Timezone)
+
+	// Enable Sunday 01:00..05:00 local rule on Maya to test DST spring-forward directly.
+	staffTok := loginUserToken(t, env.ta, seedStaffEmail, seedStaffPassword)
+	staffClient := env.ta.Client().WithBearerToken(staffTok)
+
+	_, putResp := testkit.Put[Provider](t, staffClient, "/api/v1/staff/providers/"+maya.ID+"/availability", map[string]any{
+		"rules": []scheduling.WeeklyRule{
+			{Weekday: time.Sunday, StartMinute: 60, EndMinute: 300}, // 01:00..05:00 local
+			{Weekday: time.Monday, StartMinute: 9 * 60, EndMinute: 12 * 60},
+		},
+	})
+	putResp.RequireStatus(t, http.StatusOK)
+
+	// Query Sunday 2026-03-08 (spring-forward day: 01:00 EST -> 05:00 EDT is 3 real hours).
+	// Using 60m service ("deep-tissue-massage") with 30m step:
+	//   06:00Z..07:00Z, 06:30Z..07:30Z, 07:00Z..08:00Z, 07:30Z..08:30Z, 08:00Z..09:00Z -> 5 slots, zero 02:xx EST slots.
+	slotsResp, raw := testkit.Get[ListSlotsResponse](
+		t,
+		env.ta.Client(),
+		fmt.Sprintf("/api/v1/slots?service_slug=deep-tissue-massage&provider_id=%s&from=2026-03-08T05:00:00Z&to=2026-03-08T10:00:00Z", maya.ID),
+	)
+	raw.RequireStatus(t, http.StatusOK)
+	require.Len(t, slotsResp.Items, 5)
+	assert.Equal(t, "2026-03-08T01:00:00-05:00", slotsResp.Items[0].LocalStart)
+	assert.Equal(t, "2026-03-08T03:00:00-04:00", slotsResp.Items[2].LocalStart)
+
+	// Add a blackout override for Monday 2026-03-09 -> zero slots returned on that date.
+	_, ovResp := testkit.Post[ProviderDateOverride](t, staffClient, "/api/v1/staff/providers/"+maya.ID+"/overrides", map[string]any{
+		"date":      "2026-03-09",
+		"available": false,
+		"note":      "Staff training day",
+	})
+	ovResp.RequireStatus(t, http.StatusCreated)
+
+	monSlots, monRaw := testkit.Get[ListSlotsResponse](
+		t,
+		env.ta.Client(),
+		fmt.Sprintf("/api/v1/slots?service_slug=deep-tissue-massage&provider_id=%s&from=2026-03-09T04:00:00Z&to=2026-03-10T04:00:00Z", maya.ID),
+	)
+	monRaw.RequireStatus(t, http.StatusOK)
+	assert.Empty(t, monSlots.Items)
+}
+
+func TestPackageCreditRedemptionAndCancellationFeeMath(t *testing.T) {
+	t.Parallel()
+
+	baseNow := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC) // Monday
+	env := newTestServiceApp(t, baseNow)
+
+	clientTok := loginUserToken(t, env.ta, seedClientEmail, seedClientPassword)
+	client := env.ta.Client().WithBearerToken(clientTok)
+
+	maya, err := env.svc.GetProvider(t.Context(), "maya-chen")
+	require.NoError(t, err)
+
+	// 1. Purchase 5-session prepaid package.
+	credit, pkgResp := testkit.Post[CustomerCredit](t, client, "/api/v1/packages/"+seedPackageSlug+"/purchase", map[string]any{
+		"payment_token": payments.DevTokenOK,
+	})
+	pkgResp.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, 5, credit.TotalSessions)
+	assert.Equal(t, 5, credit.RemainingSessions)
+
+	// 2. Book appointment on Wed 2026-06-03 14:00 UTC using 1 prepaid credit (no card charged).
+	wedStart := time.Date(2026, 6, 3, 14, 0, 0, 0, time.UTC)
+	creditBook, cbResp := testkit.Post[CreateBookingResult](t, client, "/api/v1/bookings", map[string]any{
+		"service_slug":  "signature-haircut",
+		"provider_id":   maya.ID,
+		"start_at":      wedStart.Format(time.RFC3339),
+		"use_credit_id": credit.ID,
+	})
+	cbResp.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, BookingStatusConfirmed, creditBook.Booking.Status)
+	assert.Equal(t, int64(0), creditBook.Booking.PaidCents)
+	assert.Equal(t, credit.ID, creditBook.Booking.UsedCreditID)
+
+	creditsAfter, cResp := testkit.Get[ListCreditsResponse](t, client, "/api/v1/credits")
+	cResp.RequireStatus(t, http.StatusOK)
+	require.Len(t, creditsAfter.Items, 1)
+	assert.Equal(t, 4, creditsAfter.Items[0].RemainingSessions)
+
+	// 3. Cancel >24h before appointment -> free cancellation restores credit back to 5.
+	cancelRes, canResp := testkit.Post[CancelBookingResult](t, client, "/api/v1/bookings/"+creditBook.Booking.ID+"/cancel", map[string]any{})
+	canResp.RequireStatus(t, http.StatusOK)
+	assert.False(t, cancelRes.IsLate)
+	assert.True(t, cancelRes.CreditRestored)
+	assert.Equal(t, BookingStatusCanceled, cancelRes.Booking.Status)
+
+	creditsRestored, _ := testkit.Get[ListCreditsResponse](t, client, "/api/v1/credits")
+	assert.Equal(t, 5, creditsRestored.Items[0].RemainingSessions)
+
+	// 4. Book a paid full-prepay appointment ($65.00) on Thu 2026-06-04 15:00 UTC, then cancel LATE (<24h).
+	thuStart := time.Date(2026, 6, 4, 15, 0, 0, 0, time.UTC)
+	paidBook, pbResp := testkit.Post[CreateBookingResult](t, client, "/api/v1/bookings", map[string]any{
+		"service_slug":  "signature-haircut",
+		"provider_id":   maya.ID,
+		"start_at":      thuStart.Format(time.RFC3339),
+		"payment_token": payments.DevTokenOK,
+	})
+	pbResp.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, int64(6500), paidBook.Booking.PaidCents)
+
+	// Advance clock to 6 hours before Thu appointment -> inside 12h reschedule cutoff & 24h free-cancel window.
+	env.setNow(thuStart.Add(-6 * time.Hour))
+
+	// Customer reschedule inside 12h window must fail with 422.
+	reschedResp := client.Post(t, "/api/v1/bookings/"+paidBook.Booking.ID+"/reschedule", map[string]any{
+		"start_at": thuStart.Add(24 * time.Hour).Format(time.RFC3339),
+	})
+	reschedResp.RequireStatus(t, http.StatusUnprocessableEntity)
+
+	// Late cancellation incurs 50% fee ($32.50) and 50% refund ($32.50).
+	lateCancel, lcResp := testkit.Post[CancelBookingResult](t, client, "/api/v1/bookings/"+paidBook.Booking.ID+"/cancel", map[string]any{})
+	lcResp.RequireStatus(t, http.StatusOK)
+	assert.True(t, lateCancel.IsLate)
+	assert.Equal(t, int64(3250), lateCancel.CancellationFeeCents)
+	assert.Equal(t, int64(3250), lateCancel.RefundCents)
+}
+
+func TestReminderTaskEnqueuingBOLAAndStaffRBAC(t *testing.T) {
+	t.Parallel()
+
+	baseNow := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC) // Monday
+	env := newTestServiceApp(t, baseNow)
+
+	custATok := loginUserToken(t, env.ta, seedClientEmail, seedClientPassword)
+	custBTok := registerUserToken(t, env.ta, "other-customer@example.com", "butterfly-other-pass")
+	staffTok := loginUserToken(t, env.ta, seedStaffEmail, seedStaffPassword)
+
+	custA := env.ta.Client().WithBearerToken(custATok)
+	custB := env.ta.Client().WithBearerToken(custBTok)
+	staff := env.ta.Client().WithBearerToken(staffTok)
+
+	maya, err := env.svc.GetProvider(t.Context(), "maya-chen")
+	require.NoError(t, err)
+
+	// Acquire a checkout slot hold, then book Wed 2026-06-03 15:00 UTC.
+	apptStart := time.Date(2026, 6, 3, 15, 0, 0, 0, time.UTC)
+	hold, holdResp := testkit.Post[SlotHold](t, custA, "/api/v1/slots/hold", map[string]any{
+		"service_slug": "deep-tissue-massage",
+		"provider_id":  maya.ID,
+		"start_at":     apptStart.Format(time.RFC3339),
+	})
+	holdResp.RequireStatus(t, http.StatusCreated)
+	assert.NotEmpty(t, hold.HoldID)
+
+	bookRes, bResp := testkit.Post[CreateBookingResult](t, custA, "/api/v1/bookings", map[string]any{
+		"service_slug":     "deep-tissue-massage",
+		"provider_id":      maya.ID,
+		"start_at":         apptStart.Format(time.RFC3339),
+		"hold_id":          hold.HoldID,
+		"pay_deposit_only": true,
+		"payment_token":    payments.DevTokenOK,
+	})
+	bResp.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, BookingStatusConfirmed, bookRes.Booking.Status)
+	assert.Equal(t, int64(3500), bookRes.Booking.PaidCents)
+
+	// 1. Verify reminder task was enqueued with RunAt == start - 24h.
+	remTasks, err := env.taskMgr.List(t.Context(), tasks.ListFilter{Name: bookingReminderTask})
+	require.NoError(t, err)
+	require.Len(t, remTasks, 1)
+	assert.Equal(t, apptStart.Add(-24*time.Hour), remTasks[0].RunAt)
+
+	// Execute reminder handler directly to verify email delivery via mail.MemoryBackend.
+	require.NoError(t, env.svc.sendBookingReminder(t.Context(), bookRes.Booking.ID))
+	remMsg, ok := env.mailMem.LastTo(seedClientEmail)
+	require.True(t, ok)
+	assert.Contains(t, remMsg.Subject, "Reminder:")
+
+	// 2. Strict BOLA: Customer B receives 403 on Customer A's booking (GET, reschedule, cancel).
+	custB.Get(t, "/api/v1/bookings/"+bookRes.Booking.ID).RequireStatus(t, http.StatusForbidden)
+	custB.Post(t, "/api/v1/bookings/"+bookRes.Booking.ID+"/reschedule", map[string]any{
+		"start_at": apptStart.Add(24 * time.Hour).Format(time.RFC3339),
+	}).RequireStatus(t, http.StatusForbidden)
+	custB.Post(t, "/api/v1/bookings/"+bookRes.Booking.ID+"/cancel", map[string]any{}).RequireStatus(t, http.StatusForbidden)
+
+	// 3. Staff RBAC: non-staff customer receives 403 on staff endpoints.
+	custA.Get(t, "/api/v1/staff/bookings").RequireStatus(t, http.StatusForbidden)
+	custA.Post(t, "/api/v1/staff/bookings/"+bookRes.Booking.ID+"/status", map[string]any{
+		"status": BookingStatusCheckedIn,
+	}).RequireStatus(t, http.StatusForbidden)
+
+	// 4. Staff holding booking.manage succeeds (200) listing and checking in the booking.
+	staffList, slResp := testkit.Get[ListBookingsResponse](t, staff, "/api/v1/staff/bookings")
+	slResp.RequireStatus(t, http.StatusOK)
+	require.Len(t, staffList.Items, 1)
+	assert.Equal(t, bookRes.Booking.ID, staffList.Items[0].ID)
+
+	checkedIn, ciResp := testkit.Post[Booking](t, staff, "/api/v1/staff/bookings/"+bookRes.Booking.ID+"/status", map[string]any{
+		"status": BookingStatusCheckedIn,
+	})
+	ciResp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, BookingStatusCheckedIn, checkedIn.Status)
+}
+
+func TestPaymentWebhookIdempotencyAndDeployCheck(t *testing.T) {
+	t.Parallel()
+
+	baseNow := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	env := newTestServiceApp(t, baseNow)
+
+	custTok := loginUserToken(t, env.ta, seedClientEmail, seedClientPassword)
+	cust := env.ta.Client().WithBearerToken(custTok)
+	maya, err := env.svc.GetProvider(t.Context(), "maya-chen")
+	require.NoError(t, err)
+
+	// Create booking without payment_token -> status pending awaiting webhook.
+	apptStart := time.Date(2026, 6, 3, 16, 0, 0, 0, time.UTC)
+	pendingRes, resp := testkit.Post[CreateBookingResult](t, cust, "/api/v1/bookings", map[string]any{
+		"service_slug": "express-consultation",
+		"provider_id":  maya.ID,
+		"start_at":     apptStart.Format(time.RFC3339),
+	})
+	resp.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, BookingStatusPending, pendingRes.Booking.Status)
+
+	// Deliver signed DevGateway payment_intent.succeeded webhook twice.
+	amt := money.MustNew(pendingRes.Booking.SubtotalCents, money.USD)
+	body, sigHeader, err := env.devGW.SignWebhook(payments.WebhookEvent{
+		ID:         "evt_svc_001",
+		Provider:   payments.DevProviderName,
+		Type:       payments.EventPaymentSucceeded,
+		IntentID:   pendingRes.Booking.PaymentIntentID,
+		OrderID:    pendingRes.Booking.ID,
+		Status:     payments.StatusSucceeded,
+		Amount:     &amt,
+		OccurredAt: baseNow,
+	})
+	require.NoError(t, err)
+
+	postWebhook := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/payments/webhook/dev", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(payments.DevWebhookSignatureHeader, sigHeader)
+		rec := httptest.NewRecorder()
+		env.ta.Router().ServeHTTP(rec, req)
+		return rec
+	}
+
+	first := postWebhook()
+	require.Equal(t, http.StatusOK, first.Code)
+	assert.Contains(t, first.Body.String(), `"processed":true`)
+
+	second := postWebhook()
+	require.Equal(t, http.StatusOK, second.Code)
+	assert.Contains(t, second.Body.String(), `"processed":false`)
+
+	updated, gResp := testkit.Get[Booking](t, cust, "/api/v1/bookings/"+pendingRes.Booking.ID)
+	gResp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, BookingStatusConfirmed, updated.Status)
+	assert.Equal(t, int64(4500), updated.PaidCents)
+
+	// Deploy check must flag DevGateway with commerce.E001.
+	reg := checks.NewRegistry()
+	require.NoError(t, env.svc.RegisterChecks(reg))
+	report := reg.Run(t.Context(), env.ta.Engine(), checks.RunOptions{Deploy: true})
+	assert.True(t, report.HasErrors(), "commerce.E001 must fail deploy checks when DevGateway is active")
+	require.Len(t, report.Messages, 1)
+	assert.Equal(t, "commerce.E001", report.Messages[0].ID)
+}

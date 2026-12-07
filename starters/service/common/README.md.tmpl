@@ -1,0 +1,39 @@
+# [[ .Title ]]
+
+Level 2 Service Booking & Time-Based Scheduling application scaffolded with [Butterfly](https://butterfly.dev).
+
+## Features
+
+- **Timezone & DST-safe scheduling** via `commerce/scheduling` (weekly rules, date overrides/blackouts, prep/cleanup buffers, concurrent double-booking exclusion on SQLite WAL & PostgreSQL)
+- **Exact integer pricing** via `commerce/money` (service fees, add-ons, deposits, cancellation fee/refund splits)
+- **Short-lived slot holds** during checkout via `commerce/holds` (`resource_type = "slot"`)
+- **Zero-config local payments** via `commerce/payments` `DevGateway` (switch to Stripe in production with `BUTTERFLY_PAYMENT_PROVIDER=stripe`)
+- **Prepaid session packages & credit redemption**
+- **Automated confirmation & 24h reminder emails** via `tasks/` + `mail/`
+- **Multi-role RBAC** via `auth/perm` (`booking.manage` for staff schedule management & strict BOLA `403` isolation between customers)
+- **Headless OpenAPI 3.1 API** at `/api/v1/*`[[- if eq .Template "htmx" ]] plus **zero-build HTMX slot picker & staff portal** at `/*`[[- end ]]
+
+## Quickstart
+
+```bash
+go run . migrate
+go run . seed
+go run . serve
+```
+
+Demo accounts created by `go run . seed`:
+
+| Role | Email | Password |
+| :--- | :--- | :--- |
+| Customer | `client@example.com` | `butterfly-client-pass` |
+| Staff (`booking.manage`) | `staff@example.com` | `butterfly-staff-pass` |
+| Admin (Superuser) | `admin@example.com` | `butterfly-admin-pass` |
+
+## Useful Commands
+
+```bash
+make test          # Run tests with -race
+make check         # Run Butterfly system checks
+make check-deploy  # Run production deployment checks (enforces commerce.E001)
+make openapi       # Export OpenAPI 3.1 JSON spec
+```

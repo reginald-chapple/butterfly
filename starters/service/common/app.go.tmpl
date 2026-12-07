@@ -1,0 +1,101 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"[[ .ButterflyModule ]]/admin"
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth"
+	"[[ .ButterflyModule ]]/cache"
+	"[[ .ButterflyModule ]]/cli"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/mail"
+	"[[ .ButterflyModule ]]/openapi"
+	"[[ .ButterflyModule ]]/storage"
+	"[[ .ButterflyModule ]]/tasks"
+)
+
+// AppModules wires Butterfly's built-in batteries together with this project's
+// ServiceApp so the CLI binary and testkit suites run the exact same app graph.
+func AppModules(svcApp *ServiceApp, mailOpts []mail.AppOption, authOpts ...auth.Option) []app.App {
+	if svcApp == nil {
+		svcApp = NewServiceApp()
+	}
+	authOptions := append([]auth.Option{auth.WithIssuer("[[ .ProjectName ]]")}, authOpts...)
+	return []app.App{
+		auth.NewApp(authOptions...),
+		tasks.NewApp(),
+		mail.NewApp(mailOpts...),
+		storage.NewApp(storage.WithMountLocalHandler("/storage")),
+		cache.NewApp(),
+		admin.NewApp(admin.WithSiteOptions(admin.WithTitle("[[ .Title ]] Admin"))),
+		svcApp,
+	}
+}
+
+// AppOpenAPIConfig returns the OpenAPI 3.1 metadata and security schemes for
+// headless mobile, web, and third-party booking integrations.
+func AppOpenAPIConfig() openapi.Config {
+	return openapi.Config{
+		Title:       "[[ .Title ]] Booking API",
+		Version:     "0.1.0",
+		Description: "Service booking & scheduling platform built with Butterfly: services, add-ons, DST-safe slot generation, atomic booking holds, deposits, prepaid packages, and RBAC staff schedule management.",
+		Servers: []openapi.Server{
+			{URL: "http://127.0.0.1:8080", Description: "Local development server"},
+		},
+		SpecPath: "/openapi.json",
+		SecuritySchemes: map[string]*openapi.SecurityScheme{
+			"bearerAuth": {
+				Type:         "http",
+				Scheme:       "bearer",
+				BearerFormat: "JWT",
+				Description:  "API mode: opaque session token or tokenized JWT via Authorization: Bearer <token>",
+			},
+			"sessionCookie": {
+				Type:        "apiKey",
+				In:          "cookie",
+				Name:        "bf_session",
+				Description: "Browser mode: HttpOnly session cookie paired with X-CSRF-Token header",
+			},
+		},
+	}
+}
+
+// AppCLIOptions builds the Cobra management CLI options for this project.
+func AppCLIOptions(svcApp *ServiceApp, authOpts ...auth.Option) cli.Options {
+	return cli.Options{
+		Name:        "[[ .ProjectName ]]",
+		Description: "[[ .Title ]] — Service booking & scheduling app built with Butterfly",
+		Version:     "0.1.0",
+		Apps:        AppModules(svcApp, nil, authOpts...),
+		OpenAPI:     AppOpenAPIConfig(),
+	}
+}
+
+// buildPaymentGatewayFromEnv selects DevGateway (default for zero-config local
+// runs) or StripeGateway when BUTTERFLY_PAYMENT_PROVIDER=stripe is configured.
+func buildPaymentGatewayFromEnv() (payments.Gateway, error) {
+	provider := strings.ToLower(strings.TrimSpace(os.Getenv("BUTTERFLY_PAYMENT_PROVIDER")))
+	switch provider {
+	case "", payments.DevProviderName:
+		var opts []payments.DevOption
+		if secret := strings.TrimSpace(os.Getenv("BUTTERFLY_DEV_WEBHOOK_SECRET")); secret != "" {
+			opts = append(opts, payments.WithDevWebhookSecret(secret))
+		}
+		return payments.NewDevGateway(opts...)
+	case payments.StripeProviderName:
+		secretKey := strings.TrimSpace(os.Getenv("BUTTERFLY_STRIPE_SECRET_KEY"))
+		var opts []payments.StripeOption
+		if whSecret := strings.TrimSpace(os.Getenv("BUTTERFLY_STRIPE_WEBHOOK_SECRET")); whSecret != "" {
+			opts = append(opts, payments.WithStripeWebhookSecret(whSecret))
+		}
+		if baseURL := strings.TrimSpace(os.Getenv("BUTTERFLY_STRIPE_BASE_URL")); baseURL != "" {
+			opts = append(opts, payments.WithStripeBaseURL(baseURL))
+		}
+		return payments.NewStripeGateway(secretKey, opts...)
+	default:
+		return nil, fmt.Errorf("unsupported BUTTERFLY_PAYMENT_PROVIDER %q (expected dev or stripe)", provider)
+	}
+}

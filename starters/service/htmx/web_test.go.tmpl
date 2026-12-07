@@ -1,0 +1,186 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/web/htmx"
+)
+
+func loginBrowserCookies(t *testing.T, env *testServiceEnv, email, password string) (*http.Cookie, *http.Cookie) {
+	t.Helper()
+	form := url.Values{
+		"email":    {email},
+		"password": {password},
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	env.ta.Router().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusSeeOther, rec.Code)
+
+	defCfg := session.DefaultConfig()
+	var sessCookie, csrfCookie *http.Cookie
+	for _, ck := range rec.Result().Cookies() {
+		switch ck.Name {
+		case defCfg.CookieName:
+			sessCookie = ck
+		case defCfg.CSRFCookieName:
+			csrfCookie = ck
+		}
+	}
+	require.NotNil(t, sessCookie)
+	require.NotNil(t, csrfCookie)
+	return sessCookie, csrfCookie
+}
+
+func TestHTMXSlotPickerCheckoutCSRFXSSAndStaffPortal(t *testing.T) {
+	t.Parallel()
+
+	baseNow := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC) // Monday
+	env := newTestServiceApp(t, baseNow)
+
+	// 1. Catalog home renders seeded services with strict CSP and embedded HTMX.
+	homeRec := httptest.NewRecorder()
+	env.ta.Router().ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusOK, homeRec.Code)
+	assert.Contains(t, homeRec.Body.String(), "Signature Haircut")
+	assert.Contains(t, homeRec.Body.String(), "/static/htmx.min.js")
+	csp := homeRec.Header().Get("Content-Security-Policy")
+	assert.Contains(t, csp, "script-src 'self'")
+	assert.Contains(t, csp, "frame-ancestors 'none'")
+
+	// XSS auto-escaping check on search query.
+	xssRec := httptest.NewRecorder()
+	xssReq := httptest.NewRequest(http.MethodGet, "/?q=%3Cscript%3Ealert(1)%3C/script%3E", nil)
+	xssReq.Header.Set(htmx.HeaderHXRequest, "true")
+	env.ta.Router().ServeHTTP(xssRec, xssReq)
+	assert.Equal(t, http.StatusOK, xssRec.Code)
+	assert.NotContains(t, xssRec.Body.String(), "<script>alert(1)</script>")
+
+	// 2. Interactive HTMX day/week slot picker returns live slots for Maya on Tue 2026-06-02.
+	maya, err := env.svc.GetProvider(t.Context(), "maya-chen")
+	require.NoError(t, err)
+
+	slotsRec := httptest.NewRecorder()
+	slotsReq := httptest.NewRequest(
+		http.MethodGet,
+		"/services/signature-haircut/slots?provider_id="+maya.ID+"&date=2026-06-02&view=day",
+		nil,
+	)
+	slotsReq.Header.Set(htmx.HeaderHXRequest, "true")
+	env.ta.Router().ServeHTTP(slotsRec, slotsReq)
+	assert.Equal(t, http.StatusOK, slotsRec.Code)
+	assert.Contains(t, slotsRec.Body.String(), "Maya Chen")
+	assert.Contains(t, slotsRec.Body.String(), "2026-06-02T09:00:00-04:00")
+
+	// 3. Customer signs in via browser form.
+	custSess, custCSRF := loginBrowserCookies(t, env, seedClientEmail, seedClientPassword)
+
+	// Load /book countdown slot-hold checkout page for Tue 2026-06-02 10:00 EDT (14:00 UTC).
+	slotStart := "2026-06-02T14:00:00Z"
+	bookPageRec := httptest.NewRecorder()
+	bookPageReq := httptest.NewRequest(
+		http.MethodGet,
+		"/book?service_slug=signature-haircut&provider_id="+maya.ID+"&start_at="+url.QueryEscape(slotStart),
+		nil,
+	)
+	bookPageReq.AddCookie(custSess)
+	bookPageReq.AddCookie(custCSRF)
+	env.ta.Router().ServeHTTP(bookPageRec, bookPageReq)
+	assert.Equal(t, http.StatusOK, bookPageRec.Code)
+	assert.Contains(t, bookPageRec.Body.String(), "Slot reserved for checkout")
+
+	// 4. CSRF enforcement: POST /book without CSRF token returns 403 Forbidden.
+	noCSRFRec := httptest.NewRecorder()
+	noCSRFReq := httptest.NewRequest(http.MethodPost, "/book", strings.NewReader(url.Values{
+		"service_slug":  {"signature-haircut"},
+		"provider_id":   {maya.ID},
+		"start_at":      {slotStart},
+		"payment_token": {payments.DevTokenOK},
+	}.Encode()))
+	noCSRFReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	noCSRFReq.AddCookie(custSess)
+	noCSRFReq.AddCookie(custCSRF)
+	env.ta.Router().ServeHTTP(noCSRFRec, noCSRFReq)
+	assert.Equal(t, http.StatusForbidden, noCSRFRec.Code)
+
+	// 5. Declined payment returns 422 inline form error; approved payment redirects to /bookings/{id}.
+	declineRec := httptest.NewRecorder()
+	declineReq := httptest.NewRequest(http.MethodPost, "/book", strings.NewReader(url.Values{
+		"service_slug":  {"signature-haircut"},
+		"provider_id":   {maya.ID},
+		"start_at":      {slotStart},
+		"payment_token": {payments.DevTokenDecline},
+	}.Encode()))
+	declineReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	declineReq.Header.Set(htmx.HeaderHXRequest, "true")
+	declineReq.Header.Set("X-CSRF-Token", custCSRF.Value)
+	declineReq.AddCookie(custSess)
+	declineReq.AddCookie(custCSRF)
+	env.ta.Router().ServeHTTP(declineRec, declineReq)
+	assert.Equal(t, http.StatusUnprocessableEntity, declineRec.Code)
+	assert.Contains(t, declineRec.Body.String(), "declined")
+
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodPost, "/book", strings.NewReader(url.Values{
+		"service_slug":  {"signature-haircut"},
+		"provider_id":   {maya.ID},
+		"start_at":      {slotStart},
+		"customer_name": {"Ada Lovelace"},
+		"payment_token": {payments.DevTokenOK},
+	}.Encode()))
+	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	okReq.Header.Set(htmx.HeaderHXRequest, "true")
+	okReq.Header.Set("X-CSRF-Token", custCSRF.Value)
+	okReq.AddCookie(custSess)
+	okReq.AddCookie(custCSRF)
+	env.ta.Router().ServeHTTP(okRec, okReq)
+	assert.Equal(t, http.StatusOK, okRec.Code)
+	bookingURL := okRec.Header().Get(htmx.HeaderHXRedirect)
+	require.True(t, strings.HasPrefix(bookingURL, "/bookings/"), "expected HX-Redirect to /bookings/{id}, got %q", bookingURL)
+	bookingID := strings.TrimPrefix(bookingURL, "/bookings/")
+
+	// 6. Staff portal RBAC: customer receives 403 on /staff/schedule; staff receives 200 and can check in!
+	custStaffRec := httptest.NewRecorder()
+	custStaffReq := httptest.NewRequest(http.MethodGet, "/staff/schedule", nil)
+	custStaffReq.AddCookie(custSess)
+	custStaffReq.AddCookie(custCSRF)
+	env.ta.Router().ServeHTTP(custStaffRec, custStaffReq)
+	assert.Equal(t, http.StatusForbidden, custStaffRec.Code)
+
+	staffSess, staffCSRF := loginBrowserCookies(t, env, seedStaffEmail, seedStaffPassword)
+
+	staffRec := httptest.NewRecorder()
+	staffReq := httptest.NewRequest(http.MethodGet, "/staff/schedule", nil)
+	staffReq.AddCookie(staffSess)
+	staffReq.AddCookie(staffCSRF)
+	env.ta.Router().ServeHTTP(staffRec, staffReq)
+	assert.Equal(t, http.StatusOK, staffRec.Code)
+	assert.Contains(t, staffRec.Body.String(), "Ada Lovelace")
+
+	checkInRec := httptest.NewRecorder()
+	checkInReq := httptest.NewRequest(
+		http.MethodPost,
+		"/staff/bookings/"+bookingID+"/status",
+		strings.NewReader(url.Values{"status": {BookingStatusCheckedIn}}.Encode()),
+	)
+	checkInReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	checkInReq.Header.Set(htmx.HeaderHXRequest, "true")
+	checkInReq.Header.Set("X-CSRF-Token", staffCSRF.Value)
+	checkInReq.AddCookie(staffSess)
+	checkInReq.AddCookie(staffCSRF)
+	env.ta.Router().ServeHTTP(checkInRec, checkInReq)
+	assert.Equal(t, http.StatusOK, checkInRec.Code)
+	assert.Contains(t, checkInRec.Body.String(), BookingStatusCheckedIn)
+	assert.Contains(t, checkInRec.Header().Get(htmx.HeaderHXTriggerResp), "butterfly:toast")
+}

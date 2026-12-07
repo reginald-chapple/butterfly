@@ -1,0 +1,426 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"[[ .ButterflyModule ]]/admin"
+	"[[ .ButterflyModule ]]/api/pagination"
+	"[[ .ButterflyModule ]]/commerce/money"
+)
+
+// AdminCreateServiceInput is the payload for POST /admin/services.
+type AdminCreateServiceInput struct {
+	Slug                string `json:"slug" validate:"required,min=1,max=120"`
+	Title               string `json:"title" validate:"required,min=1,max=160"`
+	Description         string `json:"description" validate:"max=5000"`
+	DurationMinutes     int    `json:"duration_minutes" validate:"required,min=5,max=720"`
+	BufferBeforeMinutes int    `json:"buffer_before_minutes" validate:"min=0,max=240"`
+	BufferAfterMinutes  int    `json:"buffer_after_minutes" validate:"min=0,max=240"`
+	PriceCents          int64  `json:"price_cents" validate:"required,min=0"`
+	DepositCents        int64  `json:"deposit_cents" validate:"min=0"`
+	Currency            string `json:"currency,omitempty"`
+	Active              *bool  `json:"active,omitempty"`
+}
+
+// AdminUpdateServiceInput is the payload for PATCH /admin/services/{id}.
+type AdminUpdateServiceInput struct {
+	Title               *string `json:"title,omitempty" validate:"min=1,max=160"`
+	Description         *string `json:"description,omitempty" validate:"max=5000"`
+	DurationMinutes     *int    `json:"duration_minutes,omitempty" validate:"min=5,max=720"`
+	BufferBeforeMinutes *int    `json:"buffer_before_minutes,omitempty" validate:"min=0,max=240"`
+	BufferAfterMinutes  *int    `json:"buffer_after_minutes,omitempty" validate:"min=0,max=240"`
+	PriceCents          *int64  `json:"price_cents,omitempty" validate:"min=0"`
+	DepositCents        *int64  `json:"deposit_cents,omitempty" validate:"min=0"`
+	Active              *bool   `json:"active,omitempty"`
+}
+
+// AdminCreateProviderInput is the payload for POST /admin/providers.
+type AdminCreateProviderInput struct {
+	Slug     string `json:"slug" validate:"required,min=1,max=120"`
+	Name     string `json:"name" validate:"required,min=1,max=160"`
+	Bio      string `json:"bio" validate:"max=2000"`
+	Timezone string `json:"timezone" validate:"required"`
+	Active   *bool  `json:"active,omitempty"`
+}
+
+// AdminUpdateProviderInput is the payload for PATCH /admin/providers/{id}.
+type AdminUpdateProviderInput struct {
+	Name     *string `json:"name,omitempty" validate:"min=1,max=160"`
+	Bio      *string `json:"bio,omitempty" validate:"max=2000"`
+	Timezone *string `json:"timezone,omitempty"`
+	Active   *bool   `json:"active,omitempty"`
+}
+
+// AdminUpdateBookingInput is the payload for PATCH /admin/bookings/{id}.
+type AdminUpdateBookingInput struct {
+	Status *string `json:"status,omitempty" validate:"oneof=pending confirmed checked_in completed no_show canceled"`
+}
+
+// RegisterAdmin exposes services, providers, and bookings through Butterfly's
+// headless /admin API.
+func (s *ServiceApp) RegisterAdmin(site *admin.Site) error {
+	if err := s.registerServicesAdmin(site); err != nil {
+		return err
+	}
+	if err := s.registerProvidersAdmin(site); err != nil {
+		return err
+	}
+	return s.registerBookingsAdmin(site)
+}
+
+func (s *ServiceApp) registerServicesAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[Service, AdminCreateServiceInput, AdminUpdateServiceInput]{
+		Slug:           "services",
+		Label:          "Service",
+		PluralLabel:    "Services",
+		App:            "service",
+		ListDisplay:    []string{"id", "slug", "title", "duration_minutes", "price_cents", "deposit_cents", "active"},
+		SearchFields:   []string{"title", "slug", "description"},
+		SortFields:     []string{"created_at", "title", "price_cents"},
+		DefaultSort:    "-created_at",
+		ReadOnlyFields: []string{"id", "created_at", "updated_at"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[Service], error) {
+			var total int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM svc_services`).Scan(&total); err != nil {
+				return pagination.OffsetPage[Service]{}, err
+			}
+			rows, err := s.db.QueryContext(ctx, `
+SELECT id, slug, title, description, duration_minutes, buffer_before_minutes,
+	buffer_after_minutes, price_cents, deposit_cents, currency, active, created_at, updated_at
+FROM svc_services ORDER BY created_at DESC LIMIT ? OFFSET ?`, q.PageSize, q.Offset)
+			if err != nil {
+				return pagination.OffsetPage[Service]{}, err
+			}
+			defer func() { _ = rows.Close() }()
+
+			items := []Service{}
+			for rows.Next() {
+				svc, scanErr := scanService(rows)
+				if scanErr != nil {
+					return pagination.OffsetPage[Service]{}, scanErr
+				}
+				items = append(items, svc)
+			}
+			if err := rows.Err(); err != nil {
+				return pagination.OffsetPage[Service]{}, err
+			}
+			return pagination.NewOffsetPage(items, total, q.Page, q.PageSize), nil
+		},
+		Get: func(ctx context.Context, id string) (Service, error) {
+			row := s.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, duration_minutes, buffer_before_minutes,
+	buffer_after_minutes, price_cents, deposit_cents, currency, active, created_at, updated_at
+FROM svc_services WHERE id = ?`, id)
+			svc, err := scanService(row)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Service{}, admin.ErrNotFound
+				}
+				return Service{}, err
+			}
+			return svc, nil
+		},
+		Create: func(ctx context.Context, in AdminCreateServiceInput) (Service, error) {
+			curCode := strings.ToUpper(strings.TrimSpace(in.Currency))
+			if curCode == "" {
+				curCode = defaultCurrency
+			}
+			if _, err := money.ParseCurrency(curCode); err != nil {
+				return Service{}, fmt.Errorf("invalid currency %q: %w", curCode, err)
+			}
+			active := true
+			if in.Active != nil {
+				active = *in.Active
+			}
+			now := s.now()
+			nowStr := now.Format(svcTimeFormat)
+			svc := Service{
+				ID:                  "svc_" + uuid.NewString(),
+				Slug:                strings.ToLower(strings.TrimSpace(in.Slug)),
+				Title:               strings.TrimSpace(in.Title),
+				Description:         strings.TrimSpace(in.Description),
+				DurationMinutes:     in.DurationMinutes,
+				BufferBeforeMinutes: in.BufferBeforeMinutes,
+				BufferAfterMinutes:  in.BufferAfterMinutes,
+				PriceCents:          in.PriceCents,
+				PriceDisplay:        formatMoneyMinor(in.PriceCents, curCode),
+				DepositCents:        in.DepositCents,
+				DepositDisplay:      formatMoneyMinor(in.DepositCents, curCode),
+				Currency:            curCode,
+				Active:              active,
+				CreatedAt:           now,
+				UpdatedAt:           now,
+			}
+			if _, err := s.db.ExecContext(ctx, `
+INSERT INTO svc_services (
+	id, slug, title, description, duration_minutes, buffer_before_minutes,
+	buffer_after_minutes, price_cents, deposit_cents, currency, active, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				svc.ID, svc.Slug, svc.Title, svc.Description, svc.DurationMinutes,
+				svc.BufferBeforeMinutes, svc.BufferAfterMinutes, svc.PriceCents,
+				svc.DepositCents, svc.Currency, svc.Active, nowStr, nowStr,
+			); err != nil {
+				return Service{}, err
+			}
+			return svc, nil
+		},
+		Update: func(ctx context.Context, id string, in AdminUpdateServiceInput) (Service, error) {
+			row := s.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, duration_minutes, buffer_before_minutes,
+	buffer_after_minutes, price_cents, deposit_cents, currency, active, created_at, updated_at
+FROM svc_services WHERE id = ?`, id)
+			svc, err := scanService(row)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Service{}, admin.ErrNotFound
+				}
+				return Service{}, err
+			}
+			if in.Title != nil {
+				svc.Title = strings.TrimSpace(*in.Title)
+			}
+			if in.Description != nil {
+				svc.Description = strings.TrimSpace(*in.Description)
+			}
+			if in.DurationMinutes != nil {
+				svc.DurationMinutes = *in.DurationMinutes
+			}
+			if in.BufferBeforeMinutes != nil {
+				svc.BufferBeforeMinutes = *in.BufferBeforeMinutes
+			}
+			if in.BufferAfterMinutes != nil {
+				svc.BufferAfterMinutes = *in.BufferAfterMinutes
+			}
+			if in.PriceCents != nil {
+				svc.PriceCents = *in.PriceCents
+			}
+			if in.DepositCents != nil {
+				svc.DepositCents = *in.DepositCents
+			}
+			if in.Active != nil {
+				svc.Active = *in.Active
+			}
+			svc.UpdatedAt = s.now()
+			svc.PriceDisplay = formatMoneyMinor(svc.PriceCents, svc.Currency)
+			svc.DepositDisplay = formatMoneyMinor(svc.DepositCents, svc.Currency)
+			if _, err := s.db.ExecContext(ctx, `
+UPDATE svc_services
+SET title = ?, description = ?, duration_minutes = ?, buffer_before_minutes = ?,
+	buffer_after_minutes = ?, price_cents = ?, deposit_cents = ?, active = ?, updated_at = ?
+WHERE id = ?`,
+				svc.Title, svc.Description, svc.DurationMinutes, svc.BufferBeforeMinutes,
+				svc.BufferAfterMinutes, svc.PriceCents, svc.DepositCents, svc.Active,
+				svc.UpdatedAt.Format(svcTimeFormat), svc.ID,
+			); err != nil {
+				return Service{}, err
+			}
+			return svc, nil
+		},
+		Delete: func(ctx context.Context, id string) error {
+			res, err := s.db.ExecContext(ctx, `DELETE FROM svc_services WHERE id = ?`, id)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return admin.ErrNotFound
+			}
+			return nil
+		},
+	})
+}
+
+func (s *ServiceApp) registerProvidersAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[Provider, AdminCreateProviderInput, AdminUpdateProviderInput]{
+		Slug:           "providers",
+		Label:          "Provider",
+		PluralLabel:    "Providers",
+		App:            "service",
+		ListDisplay:    []string{"id", "slug", "name", "timezone", "active"},
+		SearchFields:   []string{"name", "slug", "timezone"},
+		SortFields:     []string{"name", "created_at"},
+		DefaultSort:    "name",
+		ReadOnlyFields: []string{"id", "created_at", "updated_at"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[Provider], error) {
+			var total int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM svc_providers`).Scan(&total); err != nil {
+				return pagination.OffsetPage[Provider]{}, err
+			}
+			rows, err := s.db.QueryContext(ctx, `
+SELECT id, identity_id, slug, name, bio, timezone, active, created_at, updated_at
+FROM svc_providers ORDER BY name ASC LIMIT ? OFFSET ?`, q.PageSize, q.Offset)
+			if err != nil {
+				return pagination.OffsetPage[Provider]{}, err
+			}
+			defer func() { _ = rows.Close() }()
+
+			items := []Provider{}
+			for rows.Next() {
+				p, scanErr := scanProvider(rows)
+				if scanErr != nil {
+					return pagination.OffsetPage[Provider]{}, scanErr
+				}
+				items = append(items, p)
+			}
+			if err := rows.Err(); err != nil {
+				return pagination.OffsetPage[Provider]{}, err
+			}
+			return pagination.NewOffsetPage(items, total, q.Page, q.PageSize), nil
+		},
+		Get: func(ctx context.Context, id string) (Provider, error) {
+			p, err := s.GetProvider(ctx, id)
+			if err != nil {
+				return Provider{}, admin.ErrNotFound
+			}
+			return p, nil
+		},
+		Create: func(ctx context.Context, in AdminCreateProviderInput) (Provider, error) {
+			tz := strings.TrimSpace(in.Timezone)
+			if _, err := time.LoadLocation(tz); err != nil {
+				return Provider{}, fmt.Errorf("invalid timezone %q: %w", tz, err)
+			}
+			active := true
+			if in.Active != nil {
+				active = *in.Active
+			}
+			now := s.now()
+			nowStr := now.Format(svcTimeFormat)
+			p := Provider{
+				ID:        "prov_" + uuid.NewString(),
+				Slug:      strings.ToLower(strings.TrimSpace(in.Slug)),
+				Name:      strings.TrimSpace(in.Name),
+				Bio:       strings.TrimSpace(in.Bio),
+				Timezone:  tz,
+				Active:    active,
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			if _, err := s.db.ExecContext(ctx, `
+INSERT INTO svc_providers (id, identity_id, slug, name, bio, timezone, active, created_at, updated_at)
+VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+				p.ID, p.Slug, p.Name, p.Bio, p.Timezone, p.Active, nowStr, nowStr,
+			); err != nil {
+				return Provider{}, err
+			}
+			return p, nil
+		},
+		Update: func(ctx context.Context, id string, in AdminUpdateProviderInput) (Provider, error) {
+			p, err := s.GetProvider(ctx, id)
+			if err != nil {
+				return Provider{}, admin.ErrNotFound
+			}
+			if in.Name != nil {
+				p.Name = strings.TrimSpace(*in.Name)
+			}
+			if in.Bio != nil {
+				p.Bio = strings.TrimSpace(*in.Bio)
+			}
+			if in.Timezone != nil {
+				tz := strings.TrimSpace(*in.Timezone)
+				if _, err := time.LoadLocation(tz); err != nil {
+					return Provider{}, fmt.Errorf("invalid timezone %q: %w", tz, err)
+				}
+				p.Timezone = tz
+			}
+			if in.Active != nil {
+				p.Active = *in.Active
+			}
+			p.UpdatedAt = s.now()
+			if _, err := s.db.ExecContext(ctx, `
+UPDATE svc_providers SET name = ?, bio = ?, timezone = ?, active = ?, updated_at = ?
+WHERE id = ?`,
+				p.Name, p.Bio, p.Timezone, p.Active, p.UpdatedAt.Format(svcTimeFormat), p.ID,
+			); err != nil {
+				return Provider{}, err
+			}
+			return p, nil
+		},
+		Delete: func(ctx context.Context, id string) error {
+			res, err := s.db.ExecContext(ctx, `DELETE FROM svc_providers WHERE id = ?`, id)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return admin.ErrNotFound
+			}
+			return nil
+		},
+	})
+}
+
+func (s *ServiceApp) registerBookingsAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[Booking, struct{}, AdminUpdateBookingInput]{
+		Slug:           "bookings",
+		Label:          "Booking",
+		PluralLabel:    "Bookings",
+		App:            "service",
+		ListDisplay:    []string{"id", "booking_number", "customer_email", "service_title", "provider_name", "status", "start_at"},
+		SearchFields:   []string{"booking_number", "customer_email", "customer_name"},
+		SortFields:     []string{"start_at", "created_at", "status"},
+		DefaultSort:    "-start_at",
+		ReadOnlyFields: []string{"id", "booking_number", "owner_id", "subtotal_cents", "paid_cents", "created_at"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[Booking], error) {
+			var total int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM svc_bookings`).Scan(&total); err != nil {
+				return pagination.OffsetPage[Booking]{}, err
+			}
+			rows, err := s.db.QueryContext(ctx, `
+SELECT id FROM svc_bookings ORDER BY start_at DESC LIMIT ? OFFSET ?`, q.PageSize, q.Offset)
+			if err != nil {
+				return pagination.OffsetPage[Booking]{}, err
+			}
+			var ids []string
+			for rows.Next() {
+				var id string
+				if scanErr := rows.Scan(&id); scanErr != nil {
+					_ = rows.Close()
+					return pagination.OffsetPage[Booking]{}, scanErr
+				}
+				ids = append(ids, id)
+			}
+			if err := rows.Close(); err != nil {
+				return pagination.OffsetPage[Booking]{}, err
+			}
+			if err := rows.Err(); err != nil {
+				return pagination.OffsetPage[Booking]{}, err
+			}
+
+			items := make([]Booking, 0, len(ids))
+			for _, id := range ids {
+				b, err := s.getBookingByID(ctx, id)
+				if err != nil {
+					return pagination.OffsetPage[Booking]{}, err
+				}
+				items = append(items, b)
+			}
+			return pagination.NewOffsetPage(items, total, q.Page, q.PageSize), nil
+		},
+		Get: func(ctx context.Context, id string) (Booking, error) {
+			b, err := s.getBookingByID(ctx, id)
+			if err != nil {
+				return Booking{}, admin.ErrNotFound
+			}
+			return b, nil
+		},
+		Update: func(ctx context.Context, id string, in AdminUpdateBookingInput) (Booking, error) {
+			if in.Status == nil {
+				return s.getBookingByID(ctx, id)
+			}
+			return s.UpdateBookingStatusStaff(ctx, id, *in.Status)
+		},
+	})
+}
