@@ -1,0 +1,35 @@
+# [[ .Title ]]
+
+Branded Direct-to-Consumer (DTC) storefront built with **Butterfly** (`--starter [[ .Starter ]] --template [[ .Template ]]`).
+
+## Quick Start
+
+```bash
+go run . migrate
+go run . seed
+go run . serve
+```
+
+### Seeded Local Accounts & Promo Code
+- **Customer:** `shopper@example.com` / `butterfly-shop-pass`
+- **Admin (staff + superuser):** `admin@example.com` / `butterfly-admin-pass`
+- **Promo Code:** `WELCOME10` (10% off)
+
+### Local Payments (`DevGateway`) & Production Stripe
+Out of the box, local checkout uses Butterfly's zero-key `payments.DevGateway` (`tok_ok`, `tok_decline`, `tok_pending`).
+To switch to Stripe in production:
+
+```bash
+export BUTTERFLY_PAYMENT_PROVIDER=stripe
+export BUTTERFLY_STRIPE_SECRET_KEY=sk_live_...
+export BUTTERFLY_STRIPE_WEBHOOK_SECRET=whsec_...
+```
+
+Run `go run . check --deploy` before deploying — `commerce.E001` blocks deploying with `DevGateway`.
+
+### Useful Commands
+- `make migrate` — apply SQLite/PostgreSQL migrations
+- `make seed` — idempotently seed demo accounts, 4 products, and `WELCOME10`
+- `make serve` — start HTTP server + background task workers
+- `make test` — run race-enabled unit and integration tests
+- `make openapi` — export OpenAPI 3.1 contract to `openapi.json`

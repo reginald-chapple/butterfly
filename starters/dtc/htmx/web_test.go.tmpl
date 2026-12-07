@@ -1,0 +1,205 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/web/htmx"
+)
+
+func TestHTMXStorefrontFlowSecurityAndGuestMerge(t *testing.T) {
+	t.Parallel()
+
+	env := newTestDTCApp(t)
+
+	// 1. Storefront home renders seeded products with strict CSP and embedded HTMX runtime.
+	homeRec := httptest.NewRecorder()
+	env.ta.Router().ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusOK, homeRec.Code)
+	assert.Contains(t, homeRec.Body.String(), "Everyday Canvas Tote")
+	assert.Contains(t, homeRec.Body.String(), "/static/htmx.min.js")
+	csp := homeRec.Header().Get("Content-Security-Policy")
+	assert.Contains(t, csp, "script-src 'self'")
+	assert.Contains(t, csp, "frame-ancestors 'none'")
+
+	// XSS auto-escaping check on search query.
+	xssRec := httptest.NewRecorder()
+	xssReq := httptest.NewRequest(http.MethodGet, "/?q=%3Cscript%3Ealert(1)%3C/script%3E", nil)
+	xssReq.Header.Set(htmx.HeaderHXRequest, "true")
+	env.ta.Router().ServeHTTP(xssRec, xssReq)
+	assert.Equal(t, http.StatusOK, xssRec.Code)
+	assert.NotContains(t, xssRec.Body.String(), "<script>alert(1)</script>")
+
+	// 2. Product detail + live HTMX variant swap.
+	prod, err := env.store.GetProductBySlug(t.Context(), "everyday-canvas-tote")
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(prod.Variants), 2)
+
+	detailRec := httptest.NewRecorder()
+	env.ta.Router().ServeHTTP(detailRec, httptest.NewRequest(http.MethodGet, "/products/everyday-canvas-tote", nil))
+	assert.Equal(t, http.StatusOK, detailRec.Code)
+	assert.Contains(t, detailRec.Body.String(), prod.Variants[0].SKU)
+
+	varRec := httptest.NewRecorder()
+	varReq := httptest.NewRequest(http.MethodGet, "/products/everyday-canvas-tote/variant?variant_id="+prod.Variants[1].ID, nil)
+	varReq.Header.Set(htmx.HeaderHXRequest, "true")
+	env.ta.Router().ServeHTTP(varRec, varReq)
+	assert.Equal(t, http.StatusOK, varRec.Code)
+	assert.Contains(t, varRec.Body.String(), prod.Variants[1].SKU)
+	assert.Contains(t, varRec.Body.String(), prod.Variants[1].PriceDisplay)
+
+	// 3. Guest adds variant to cart via HTMX -> receives bf_cart HttpOnly cookie + HX-Trigger cartUpdated.
+	addForm := url.Values{
+		"variant_id": {prod.Variants[0].ID},
+		"quantity":   {"2"},
+	}
+	addRec := httptest.NewRecorder()
+	addReq := httptest.NewRequest(http.MethodPost, "/cart/items", strings.NewReader(addForm.Encode()))
+	addReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addReq.Header.Set(htmx.HeaderHXRequest, "true")
+	env.ta.Router().ServeHTTP(addRec, addReq)
+	assert.Equal(t, http.StatusOK, addRec.Code)
+	assert.Contains(t, addRec.Header().Get(htmx.HeaderHXTriggerResp), "cartUpdated")
+	assert.Contains(t, addRec.Body.String(), "Everyday Canvas Tote")
+
+	var cartCookie *http.Cookie
+	for _, ck := range addRec.Result().Cookies() {
+		if ck.Name == guestCartCookie {
+			cartCookie = ck
+		}
+	}
+	require.NotNil(t, cartCookie)
+	assert.True(t, cartCookie.HttpOnly)
+
+	// 4. Guest registers via browser form -> guest cart merges automatically into user cart!
+	regForm := url.Values{
+		"email":    {"htmx-shopper@example.com"},
+		"password": {"htmx-secret-pass"},
+	}
+	regRec := httptest.NewRecorder()
+	regReq := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(regForm.Encode()))
+	regReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	regReq.AddCookie(cartCookie)
+	env.ta.Router().ServeHTTP(regRec, regReq)
+	assert.Equal(t, http.StatusSeeOther, regRec.Code)
+
+	defCfg := session.DefaultConfig()
+	var sessCookie, csrfCookie *http.Cookie
+	for _, ck := range regRec.Result().Cookies() {
+		switch ck.Name {
+		case defCfg.CookieName:
+			sessCookie = ck
+		case defCfg.CSRFCookieName:
+			csrfCookie = ck
+		}
+	}
+	require.NotNil(t, sessCookie)
+	require.NotNil(t, csrfCookie)
+
+	// Cart badge reflects the 2 merged items.
+	badgeRec := httptest.NewRecorder()
+	badgeReq := httptest.NewRequest(http.MethodGet, "/cart/badge", nil)
+	badgeReq.AddCookie(sessCookie)
+	badgeReq.AddCookie(csrfCookie)
+	env.ta.Router().ServeHTTP(badgeRec, badgeReq)
+	assert.Equal(t, http.StatusOK, badgeRec.Code)
+	assert.Contains(t, badgeRec.Body.String(), "Cart (2)")
+
+	// 5. CSRF enforcement: authenticated POST /cart/promo without CSRF token returns 403 Forbidden.
+	noCSRFRec := httptest.NewRecorder()
+	noCSRFReq := httptest.NewRequest(http.MethodPost, "/cart/promo", strings.NewReader(url.Values{"code": {"WELCOME10"}}.Encode()))
+	noCSRFReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	noCSRFReq.AddCookie(sessCookie)
+	noCSRFReq.AddCookie(csrfCookie)
+	env.ta.Router().ServeHTTP(noCSRFRec, noCSRFReq)
+	assert.Equal(t, http.StatusForbidden, noCSRFRec.Code)
+
+	// Valid promo with CSRF succeeds; bogus promo returns 422 inline error.
+	promoRec := httptest.NewRecorder()
+	promoReq := httptest.NewRequest(http.MethodPost, "/cart/promo", strings.NewReader(url.Values{"code": {"WELCOME10"}}.Encode()))
+	promoReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	promoReq.Header.Set(htmx.HeaderHXRequest, "true")
+	promoReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	promoReq.AddCookie(sessCookie)
+	promoReq.AddCookie(csrfCookie)
+	env.ta.Router().ServeHTTP(promoRec, promoReq)
+	assert.Equal(t, http.StatusOK, promoRec.Code)
+	assert.Contains(t, promoRec.Body.String(), "WELCOME10")
+
+	badPromoRec := httptest.NewRecorder()
+	badPromoReq := httptest.NewRequest(http.MethodPost, "/cart/promo", strings.NewReader(url.Values{"code": {"NOPE"}}.Encode()))
+	badPromoReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badPromoReq.Header.Set(htmx.HeaderHXRequest, "true")
+	badPromoReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	badPromoReq.AddCookie(sessCookie)
+	badPromoReq.AddCookie(csrfCookie)
+	env.ta.Router().ServeHTTP(badPromoRec, badPromoReq)
+	assert.Equal(t, http.StatusUnprocessableEntity, badPromoRec.Code)
+
+	// 6. Checkout validation (422), decline (422), and approved order confirmation!
+	badCORec := httptest.NewRecorder()
+	badCOReq := httptest.NewRequest(http.MethodPost, "/checkout", strings.NewReader(url.Values{
+		"email":         {"htmx-shopper@example.com"},
+		"full_name":     {""},
+		"payment_token": {payments.DevTokenOK},
+	}.Encode()))
+	badCOReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badCOReq.Header.Set(htmx.HeaderHXRequest, "true")
+	badCOReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	badCOReq.AddCookie(sessCookie)
+	badCOReq.AddCookie(csrfCookie)
+	env.ta.Router().ServeHTTP(badCORec, badCOReq)
+	assert.Equal(t, http.StatusUnprocessableEntity, badCORec.Code)
+
+	declineForm := url.Values{
+		"email":         {"htmx-shopper@example.com"},
+		"full_name":     {"Ada Lovelace"},
+		"line1":         {"123 Commerce Way"},
+		"city":          {"Portland"},
+		"state":         {"OR"},
+		"postal_code":   {"97201"},
+		"country":       {"US"},
+		"payment_token": {payments.DevTokenDecline},
+	}
+	decRec := httptest.NewRecorder()
+	decReq := httptest.NewRequest(http.MethodPost, "/checkout", strings.NewReader(declineForm.Encode()))
+	decReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	decReq.Header.Set(htmx.HeaderHXRequest, "true")
+	decReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	decReq.AddCookie(sessCookie)
+	decReq.AddCookie(csrfCookie)
+	env.ta.Router().ServeHTTP(decRec, decReq)
+	assert.Equal(t, http.StatusUnprocessableEntity, decRec.Code)
+	assert.Contains(t, decRec.Body.String(), "declined")
+
+	declineForm.Set("payment_token", payments.DevTokenOK)
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodPost, "/checkout", strings.NewReader(declineForm.Encode()))
+	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	okReq.Header.Set(htmx.HeaderHXRequest, "true")
+	okReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	okReq.AddCookie(sessCookie)
+	okReq.AddCookie(csrfCookie)
+	env.ta.Router().ServeHTTP(okRec, okReq)
+	assert.Equal(t, http.StatusOK, okRec.Code)
+	orderURL := okRec.Header().Get(htmx.HeaderHXRedirect)
+	require.True(t, strings.HasPrefix(orderURL, "/orders/"), "expected HX-Redirect to /orders/{id}, got %q", orderURL)
+
+	// Load order confirmation page.
+	ordRec := httptest.NewRecorder()
+	ordReq := httptest.NewRequest(http.MethodGet, orderURL, nil)
+	ordReq.AddCookie(sessCookie)
+	ordReq.AddCookie(csrfCookie)
+	env.ta.Router().ServeHTTP(ordRec, ordReq)
+	assert.Equal(t, http.StatusOK, ordRec.Code)
+	assert.Contains(t, ordRec.Body.String(), "Everyday Canvas Tote")
+	assert.Contains(t, ordRec.Body.String(), "paid")
+}

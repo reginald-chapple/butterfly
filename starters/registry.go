@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 
+	"butterfly/starters/dtc"
 	"butterfly/starters/minimal"
 )
 
@@ -66,6 +67,14 @@ var builtinStarters = []Starter{
 		Summary:   "Level 0 starter: Notes domain, Ory-inspired auth, tasks, storage, admin, OpenAPI 3.1, and optional HTMX UI.",
 		Templates: []string{TemplateHTMX, TemplateHeadless},
 		FS:        minimal.FS,
+	},
+	{
+		Name:      "dtc",
+		Level:     1,
+		Title:     "Branded DTC Storefront",
+		Summary:   "Level 1 starter: Catalog & variants, signed guest-to-user cart, promo codes, atomic TTL inventory holds, DevGateway/Stripe checkout, admin, OpenAPI 3.1, and optional HTMX storefront.",
+		Templates: []string{TemplateHTMX, TemplateHeadless},
+		FS:        dtc.FS,
 	},
 }
 

@@ -1,0 +1,427 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/hash"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/checks"
+	"[[ .ButterflyModule ]]/commerce/money"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/config"
+	"[[ .ButterflyModule ]]/mail"
+	"[[ .ButterflyModule ]]/openapi"
+	"[[ .ButterflyModule ]]/tasks"
+	"[[ .ButterflyModule ]]/testkit"
+)
+
+type testStoreEnv struct {
+	ta      *testkit.TestApp
+	store   *StoreApp
+	devGW   *payments.DevGateway
+	mailMem *mail.MemoryBackend
+	taskMgr *tasks.Manager
+}
+
+func newTestDTCApp(t *testing.T, extraOpts ...testkit.Option) *testStoreEnv {
+	t.Helper()
+
+	devGW, err := payments.NewDevGateway(payments.WithDevWebhookSecret("test-dtc-dev-webhook-secret-32bytes"))
+	require.NoError(t, err)
+
+	mailMem := mail.NewMemoryBackend()
+	storeApp := NewStoreApp(WithGateway(devGW))
+
+	opts := []testkit.Option{
+		testkit.WithApps(AppModules(
+			storeApp,
+			[]mail.AppOption{mail.WithBackend(mailMem), mail.WithFrom("orders@example.com")},
+			auth.WithArgon2Config(hash.TestArgon2Config()),
+		)...),
+		testkit.WithConfig(func(c *config.Config) {
+			c.Tasks.RunWorkers = false
+		}),
+	}
+	opts = append(opts, extraOpts...)
+
+	ta := testkit.NewTestApp(t, opts...)
+
+	flows, ok := app.Resolve[*flow.Service](ta.Engine())
+	require.True(t, ok)
+	ids, ok := app.Resolve[*identity.Store](ta.Engine())
+	require.True(t, ok)
+	require.NoError(t, storeApp.SeedDemoData(t.Context(), flows, ids))
+
+	taskMgr, ok := app.Resolve[*tasks.Manager](ta.Engine())
+	require.True(t, ok)
+
+	return &testStoreEnv{
+		ta:      ta,
+		store:   storeApp,
+		devGW:   devGW,
+		mailMem: mailMem,
+		taskMgr: taskMgr,
+	}
+}
+
+func registerUserToken(t *testing.T, ta *testkit.TestApp, email, password string) string {
+	t.Helper()
+	type authResp struct {
+		SessionToken string `json:"session_token"`
+	}
+	res, resp := testkit.Post[authResp](t, ta.Client(), "/auth/register", map[string]any{
+		"email":    email,
+		"password": password,
+	})
+	resp.RequireStatus(t, http.StatusCreated)
+	require.NotEmpty(t, res.SessionToken)
+	return res.SessionToken
+}
+
+func loginUserToken(t *testing.T, ta *testkit.TestApp, email, password string) string {
+	t.Helper()
+	type authResp struct {
+		SessionToken string `json:"session_token"`
+	}
+	res, resp := testkit.Post[authResp](t, ta.Client(), "/auth/login", map[string]any{
+		"email":    email,
+		"password": password,
+	})
+	resp.RequireStatus(t, http.StatusOK)
+	require.NotEmpty(t, res.SessionToken)
+	return res.SessionToken
+}
+
+func sampleShippingAddress() map[string]any {
+	return map[string]any{
+		"full_name":   "Ada Lovelace",
+		"line1":       "123 Commerce Way",
+		"city":        "Portland",
+		"state":       "OR",
+		"postal_code": "97201",
+		"country":     "US",
+	}
+}
+
+func TestCatalogGuestCartMergePromoAndCheckoutReceipt(t *testing.T) {
+	t.Parallel()
+
+	env := newTestDTCApp(t)
+
+	// 1. Health & catalog listing.
+	env.ta.Client().Get(t, "/healthz").RequireStatus(t, http.StatusOK)
+
+	listResp, resp := testkit.Get[ListProductsResponse](t, env.ta.Client(), "/api/v1/products")
+	resp.RequireStatus(t, http.StatusOK)
+	require.Len(t, listResp.Items, 4)
+
+	tote, resp := testkit.Get[Product](t, env.ta.Client(), "/api/v1/products/everyday-canvas-tote")
+	resp.RequireStatus(t, http.StatusOK)
+	require.NotEmpty(t, tote.Variants)
+	variant := tote.Variants[0] // $38.00 (3800 cents), stock 25
+	assert.Equal(t, int64(25), variant.AvailableStock)
+
+	// 2. Guest adds 2 units to cart (mints signed guest token).
+	guestCart, addResp := testkit.Post[CartView](t, env.ta.Client(), "/api/v1/cart/items", map[string]any{
+		"variant_id": variant.ID,
+		"quantity":   2,
+	})
+	addResp.RequireStatus(t, http.StatusCreated)
+	require.NotEmpty(t, guestCart.GuestToken)
+	assert.Equal(t, int64(2), guestCart.ItemCount)
+	assert.Equal(t, int64(7600), guestCart.Pricing.SubtotalCents)
+	assert.Equal(t, int64(0), guestCart.Pricing.ShippingCents) // >= $75.00 free shipping!
+
+	// 3. Guest applies WELCOME10 promo code (10% off 7600 = 760 -> discounted 6840 -> shipping 795, tax 8.25% of 6840 = 564).
+	guestClient := env.ta.Client().WithHeader(guestCartHeader, guestCart.GuestToken)
+	promoCart, promoResp := testkit.Post[CartView](t, guestClient, "/api/v1/cart/promo", map[string]any{
+		"code": "welcome10",
+	})
+	promoResp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, "WELCOME10", promoCart.PromoCode)
+	assert.Equal(t, int64(7600), promoCart.Pricing.SubtotalCents)
+	assert.Equal(t, int64(760), promoCart.Pricing.DiscountCents)
+	assert.Equal(t, int64(795), promoCart.Pricing.ShippingCents)
+	assert.Equal(t, int64(564), promoCart.Pricing.TaxCents)
+	assert.Equal(t, int64(6840+795+564), promoCart.Pricing.TotalCents)
+
+	// Invalid promo returns 422.
+	guestClient.Post(t, "/api/v1/cart/promo", map[string]any{"code": "BOGUS"}).RequireStatus(t, http.StatusUnprocessableEntity)
+
+	// 4. Register Alice and merge guest cart automatically when authenticated with X-Cart-Token.
+	aliceToken := registerUserToken(t, env.ta, "alice@example.com", "alice-super-secret")
+	aliceWithGuest := env.ta.Client().WithBearerToken(aliceToken).WithHeader(guestCartHeader, guestCart.GuestToken)
+
+	mergedCart, resp := testkit.Get[CartView](t, aliceWithGuest, "/api/v1/cart")
+	resp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, int64(2), mergedCart.ItemCount)
+	assert.Equal(t, "WELCOME10", mergedCart.PromoCode)
+
+	// 5. Server-authoritative pricing: unknown client-supplied price fields are strictly rejected with 422.
+	alice := env.ta.Client().WithBearerToken(aliceToken)
+	alice.Post(t, "/api/v1/checkout", map[string]any{
+		"email":            "alice@example.com",
+		"shipping_address": sampleShippingAddress(),
+		"payment_token":    payments.DevTokenOK,
+		"total_cents":      1,
+	}).RequireStatus(t, http.StatusUnprocessableEntity)
+
+	// 6. Declined card releases holds and returns 422 without decrementing stock.
+	alice.Post(t, "/api/v1/checkout", map[string]any{
+		"email":            "alice@example.com",
+		"shipping_address": sampleShippingAddress(),
+		"payment_token":    payments.DevTokenDecline,
+	}).RequireStatus(t, http.StatusUnprocessableEntity)
+
+	toteAfterDecline, resp := testkit.Get[Product](t, env.ta.Client(), "/api/v1/products/everyday-canvas-tote")
+	resp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, int64(25), toteAfterDecline.Variants[0].AvailableStock)
+
+	// 7. Approved checkout succeeds, decrements stock, clears cart, and enqueues receipt email.
+	checkoutRes, resp := testkit.Post[CheckoutResult](t, alice, "/api/v1/checkout", map[string]any{
+		"email":            "alice@example.com",
+		"shipping_address": sampleShippingAddress(),
+		"payment_token":    payments.DevTokenOK,
+	})
+	resp.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, "paid", checkoutRes.Order.Status)
+	assert.Equal(t, promoCart.Pricing.TotalCents, checkoutRes.Order.TotalCents)
+
+	// Drain background task worker and verify order receipt email captured in mail.MemoryBackend.
+	worker := env.taskMgr.NewWorker(tasks.WorkerConfig{Concurrency: 1})
+	for {
+		ran, runErr := worker.RunOnce(t.Context())
+		require.NoError(t, runErr)
+		if !ran {
+			break
+		}
+	}
+
+	receipt, found := env.mailMem.LastTo("alice@example.com")
+	require.True(t, found, "expected order confirmation email in mail.MemoryBackend")
+	assert.Contains(t, receipt.Subject, checkoutRes.Order.OrderNumber)
+	assert.Contains(t, receipt.TextBody, checkoutRes.Order.TotalDisplay)
+
+	// Stock decremented from 25 -> 23.
+	toteAfterPaid, resp := testkit.Get[Product](t, env.ta.Client(), "/api/v1/products/everyday-canvas-tote")
+	resp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, int64(23), toteAfterPaid.Variants[0].AvailableStock)
+
+	// 8. BOLA enforcement: Bob receives 403 Forbidden on Alice's order; Alice and Admin receive 200 OK.
+	bobToken := registerUserToken(t, env.ta, "bob@example.com", "bob-super-secret")
+	bob := env.ta.Client().WithBearerToken(bobToken)
+	bob.Get(t, "/api/v1/orders/"+checkoutRes.Order.ID).RequireStatus(t, http.StatusForbidden)
+
+	aliceOrder, resp := testkit.Get[Order](t, alice, "/api/v1/orders/"+checkoutRes.Order.ID)
+	resp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, checkoutRes.Order.ID, aliceOrder.ID)
+
+	adminToken := loginUserToken(t, env.ta, seedAdminEmail, seedAdminPassword)
+	adminClient := env.ta.Client().WithBearerToken(adminToken)
+	adminClient.Get(t, "/api/v1/orders/"+checkoutRes.Order.ID).RequireStatus(t, http.StatusOK)
+
+	// 9. OpenAPI 3.1 contains all headless /api/v1/* endpoints and zero HTML routes.
+	doc := openapi.Generate(env.ta.Router().Routes(), AppOpenAPIConfig())
+	for _, required := range []string{
+		"/healthz",
+		"/api/v1/products",
+		"/api/v1/products/{slug}",
+		"/api/v1/cart",
+		"/api/v1/cart/items",
+		"/api/v1/cart/promo",
+		"/api/v1/checkout",
+		"/api/v1/orders",
+		"/api/v1/orders/{id}",
+	} {
+		assert.Contains(t, doc.Paths, required)
+	}
+	assert.NotContains(t, doc.Paths, "/")
+	assert.NotContains(t, doc.Paths, "/cart")
+	assert.NotContains(t, doc.Paths, "/checkout")
+}
+
+func TestWebhookIdempotencyAndPendingCheckout(t *testing.T) {
+	t.Parallel()
+
+	env := newTestDTCApp(t)
+
+	aliceToken := registerUserToken(t, env.ta, "webhook@example.com", "webhook-secret-pass")
+	alice := env.ta.Client().WithBearerToken(aliceToken)
+
+	prod, resp := testkit.Get[Product](t, env.ta.Client(), "/api/v1/products/merino-watch-cap")
+	resp.RequireStatus(t, http.StatusOK)
+	variant := prod.Variants[0] // stock 24
+
+	_, resp = testkit.Post[CartView](t, alice, "/api/v1/cart/items", map[string]any{
+		"variant_id": variant.ID,
+		"quantity":   3,
+	})
+	resp.RequireStatus(t, http.StatusCreated)
+
+	// Checkout with tok_pending leaves order pending with active hold of 3.
+	checkoutRes, resp := testkit.Post[CheckoutResult](t, alice, "/api/v1/checkout", map[string]any{
+		"email":            "webhook@example.com",
+		"shipping_address": sampleShippingAddress(),
+		"payment_token":    payments.DevTokenPending,
+	})
+	resp.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, "pending", checkoutRes.Order.Status)
+
+	// Live available_stock reflects the active hold (24 - 3 = 21).
+	prodHeld, resp := testkit.Get[Product](t, env.ta.Client(), "/api/v1/products/merino-watch-cap")
+	resp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, int64(21), prodHeld.Variants[0].AvailableStock)
+
+	// Sign a payment_intent.succeeded webhook and deliver it TWICE.
+	amt := money.MustNew(checkoutRes.Order.TotalCents, money.USD)
+	payload, sig, err := env.devGW.SignWebhook(payments.WebhookEvent{
+		ID:       "evt_idempotent_1",
+		Type:     payments.EventPaymentSucceeded,
+		IntentID: checkoutRes.Order.PaymentIntentID,
+		OrderID:  checkoutRes.Order.ID,
+		Status:   payments.StatusSucceeded,
+		Amount:   &amt,
+	})
+	require.NoError(t, err)
+
+	// Unsigned webhook rejected with 401.
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/payments/webhook/dev", bytes.NewReader(payload))
+	badRec := httptest.NewRecorder()
+	env.ta.Router().ServeHTTP(badRec, badReq)
+	assert.Equal(t, http.StatusUnauthorized, badRec.Code)
+
+	// Drain any prior registration emails and reset memory outbox before delivering webhooks.
+	worker := env.taskMgr.NewWorker(tasks.WorkerConfig{Concurrency: 1})
+	for {
+		ran, runErr := worker.RunOnce(t.Context())
+		require.NoError(t, runErr)
+		if !ran {
+			break
+		}
+	}
+	env.mailMem.Reset()
+
+	// Deliver the same signed webhook TWICE; only the first delivery must finalize & send email.
+	for range 2 {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/payments/webhook/dev", bytes.NewReader(payload))
+		req.Header.Set(payments.DevWebhookSignatureHeader, sig)
+		rec := httptest.NewRecorder()
+		env.ta.Router().ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code)
+	}
+
+	// Drain worker: only ONE receipt email should have been enqueued despite 2 webhook deliveries.
+	for {
+		ran, runErr := worker.RunOnce(t.Context())
+		require.NoError(t, runErr)
+		if !ran {
+			break
+		}
+	}
+	assert.Equal(t, 1, env.mailMem.Len())
+
+	// Stock decremented ONCE (24 -> 21, NOT 18).
+	prodFinal, resp := testkit.Get[Product](t, env.ta.Client(), "/api/v1/products/merino-watch-cap")
+	resp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, int64(21), prodFinal.Variants[0].StockOnHand)
+	assert.Equal(t, int64(21), prodFinal.Variants[0].AvailableStock)
+}
+
+func TestConcurrentCheckoutPreventsOverselling(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "dtc_race.sqlite")
+	env := newTestDTCApp(t, testkit.WithConfig(func(c *config.Config) {
+		c.Database.Driver = "sqlite"
+		c.Database.DSN = dbPath
+		c.Tasks.RunWorkers = false
+	}))
+
+	// Limit stock on one variant to 2 units.
+	prod, resp := testkit.Get[Product](t, env.ta.Client(), "/api/v1/products/stoneware-pour-over-mug")
+	resp.RequireStatus(t, http.StatusOK)
+	variant := prod.Variants[0]
+	_, err := env.ta.DB().ExecContext(t.Context(), `UPDATE dtc_variants SET stock_on_hand = 2 WHERE id = ?`, variant.ID)
+	require.NoError(t, err)
+
+	// Pre-create 8 shoppers each holding 1 unit in their own cart.
+	const shoppers = 8
+	tokens := make([]string, shoppers)
+	for i := range shoppers {
+		email := fmt.Sprintf("racer-%d@example.com", i)
+		tokens[i] = registerUserToken(t, env.ta, email, "racer-password-123")
+		client := env.ta.Client().WithBearerToken(tokens[i])
+		_, addResp := testkit.Post[CartView](t, client, "/api/v1/cart/items", map[string]any{
+			"variant_id": variant.ID,
+			"quantity":   1,
+		})
+		addResp.RequireStatus(t, http.StatusCreated)
+	}
+
+	// Fire all 8 checkouts simultaneously.
+	start := make(chan struct{})
+	var (
+		wg        sync.WaitGroup
+		created   atomic.Int64
+		conflicts atomic.Int64
+	)
+
+	for i := range shoppers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			client := env.ta.Client().WithBearerToken(tokens[idx])
+			r := client.Post(t, "/api/v1/checkout", map[string]any{
+				"email":            fmt.Sprintf("racer-%d@example.com", idx),
+				"shipping_address": sampleShippingAddress(),
+				"payment_token":    payments.DevTokenOK,
+			})
+			switch r.StatusCode {
+			case http.StatusCreated:
+				created.Add(1)
+			case http.StatusConflict:
+				conflicts.Add(1)
+			default:
+				t.Errorf("shopper %d got unexpected status %d: %s", idx, r.StatusCode, string(r.Body))
+			}
+		}(i)
+	}
+
+	close(start)
+	wg.Wait()
+
+	assert.Equal(t, int64(2), created.Load(), "exactly 2 checkouts must succeed against stock_on_hand=2")
+	assert.Equal(t, int64(shoppers-2), conflicts.Load(), "remaining 6 checkouts must receive 409 Conflict")
+
+	var stockAfter int64
+	err = env.ta.DB().QueryRowContext(t.Context(), `SELECT stock_on_hand FROM dtc_variants WHERE id = ?`, variant.ID).Scan(&stockAfter)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), stockAfter)
+}
+
+func TestDevGatewayDeployCheckFailsInProduction(t *testing.T) {
+	t.Parallel()
+
+	env := newTestDTCApp(t)
+	reg := checks.NewRegistry()
+	require.NoError(t, env.store.RegisterChecks(reg))
+
+	report := reg.Run(t.Context(), env.ta.Engine(), checks.RunOptions{Deploy: true})
+	assert.True(t, report.HasErrors())
+	require.Len(t, report.Messages, 1)
+	assert.Equal(t, "commerce.E001", report.Messages[0].ID)
+}

@@ -1,0 +1,542 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"[[ .ButterflyModule ]]/admin"
+	"[[ .ButterflyModule ]]/api/pagination"
+	"[[ .ButterflyModule ]]/commerce/money"
+)
+
+// AdminCreateProductInput is the payload for POST /admin/products.
+type AdminCreateProductInput struct {
+	Slug        string `json:"slug" validate:"required,min=1,max=120"`
+	Title       string `json:"title" validate:"required,min=1,max=160"`
+	Description string `json:"description" validate:"max=5000"`
+	ImageKey    string `json:"image_key,omitempty" validate:"max=512"`
+	Active      *bool  `json:"active,omitempty"`
+}
+
+// AdminUpdateProductInput is the payload for PATCH /admin/products/{id}.
+type AdminUpdateProductInput struct {
+	Slug        *string `json:"slug,omitempty" validate:"min=1,max=120"`
+	Title       *string `json:"title,omitempty" validate:"min=1,max=160"`
+	Description *string `json:"description,omitempty" validate:"max=5000"`
+	ImageKey    *string `json:"image_key,omitempty" validate:"max=512"`
+	Active      *bool   `json:"active,omitempty"`
+}
+
+// AdminCreateVariantInput is the payload for POST /admin/variants.
+type AdminCreateVariantInput struct {
+	ProductID   string `json:"product_id" validate:"required"`
+	SKU         string `json:"sku" validate:"required,min=1,max=64"`
+	Title       string `json:"title" validate:"required,min=1,max=120"`
+	PriceCents  int64  `json:"price_cents" validate:"required,min=1"`
+	Currency    string `json:"currency,omitempty"`
+	StockOnHand int64  `json:"stock_on_hand" validate:"min=0"`
+	Active      *bool  `json:"active,omitempty"`
+}
+
+// AdminUpdateVariantInput is the payload for PATCH /admin/variants/{id}.
+type AdminUpdateVariantInput struct {
+	SKU         *string `json:"sku,omitempty" validate:"min=1,max=64"`
+	Title       *string `json:"title,omitempty" validate:"min=1,max=120"`
+	PriceCents  *int64  `json:"price_cents,omitempty" validate:"min=1"`
+	StockOnHand *int64  `json:"stock_on_hand,omitempty" validate:"min=0"`
+	Active      *bool   `json:"active,omitempty"`
+}
+
+// AdminCreatePromoInput is the payload for POST /admin/promo_codes.
+type AdminCreatePromoInput struct {
+	Code             string `json:"code" validate:"required,min=2,max=40"`
+	Kind             string `json:"kind" validate:"required,oneof=percent_bps fixed_cents"`
+	Value            int64  `json:"value" validate:"required,min=1"`
+	MinSubtotalCents int64  `json:"min_subtotal_cents" validate:"min=0"`
+	Active           *bool  `json:"active,omitempty"`
+}
+
+// AdminUpdatePromoInput is the payload for PATCH /admin/promo_codes/{id}.
+type AdminUpdatePromoInput struct {
+	Kind             *string `json:"kind,omitempty" validate:"oneof=percent_bps fixed_cents"`
+	Value            *int64  `json:"value,omitempty" validate:"min=1"`
+	MinSubtotalCents *int64  `json:"min_subtotal_cents,omitempty" validate:"min=0"`
+	Active           *bool   `json:"active,omitempty"`
+}
+
+// AdminUpdateOrderInput is the payload for PATCH /admin/orders/{id}.
+type AdminUpdateOrderInput struct {
+	Status *string `json:"status,omitempty" validate:"oneof=pending paid fulfilled canceled refunded"`
+}
+
+// RegisterAdmin exposes products, variants, promo_codes, and orders through
+// Butterfly's headless /admin API.
+func (s *StoreApp) RegisterAdmin(site *admin.Site) error {
+	if err := s.registerProductsAdmin(site); err != nil {
+		return err
+	}
+	if err := s.registerVariantsAdmin(site); err != nil {
+		return err
+	}
+	if err := s.registerPromoCodesAdmin(site); err != nil {
+		return err
+	}
+	return s.registerOrdersAdmin(site)
+}
+
+func (s *StoreApp) registerProductsAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[Product, AdminCreateProductInput, AdminUpdateProductInput]{
+		Slug:           "products",
+		Label:          "Product",
+		PluralLabel:    "Products",
+		App:            "dtc",
+		ListDisplay:    []string{"id", "slug", "title", "active", "created_at"},
+		SearchFields:   []string{"title", "slug", "description"},
+		SortFields:     []string{"created_at", "title", "slug"},
+		DefaultSort:    "-created_at",
+		ReadOnlyFields: []string{"id", "created_at", "updated_at"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[Product], error) {
+			var total int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dtc_products`).Scan(&total); err != nil {
+				return pagination.OffsetPage[Product]{}, err
+			}
+			rows, err := s.db.QueryContext(ctx, `
+SELECT id, slug, title, description, image_key, active, created_at, updated_at
+FROM dtc_products ORDER BY created_at DESC LIMIT ? OFFSET ?`, q.PageSize, q.Offset)
+			if err != nil {
+				return pagination.OffsetPage[Product]{}, err
+			}
+			defer func() { _ = rows.Close() }()
+
+			items := []Product{}
+			for rows.Next() {
+				p, scanErr := scanProduct(rows)
+				if scanErr != nil {
+					return pagination.OffsetPage[Product]{}, scanErr
+				}
+				items = append(items, p)
+			}
+			if err := rows.Err(); err != nil {
+				return pagination.OffsetPage[Product]{}, err
+			}
+			return pagination.NewOffsetPage(items, total, q.Page, q.PageSize), nil
+		},
+		Get: func(ctx context.Context, id string) (Product, error) {
+			row := s.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, image_key, active, created_at, updated_at
+FROM dtc_products WHERE id = ?`, id)
+			p, err := scanProduct(row)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Product{}, admin.ErrNotFound
+				}
+				return Product{}, err
+			}
+			if err := s.hydrateProduct(ctx, &p); err != nil {
+				return Product{}, err
+			}
+			return p, nil
+		},
+		Create: func(ctx context.Context, in AdminCreateProductInput) (Product, error) {
+			active := true
+			if in.Active != nil {
+				active = *in.Active
+			}
+			now := time.Now().UTC()
+			nowStr := now.Format(dtcTimeFormat)
+			p := Product{
+				ID:          "prod_" + uuid.NewString(),
+				Slug:        strings.ToLower(strings.TrimSpace(in.Slug)),
+				Title:       strings.TrimSpace(in.Title),
+				Description: strings.TrimSpace(in.Description),
+				ImageKey:    strings.TrimSpace(in.ImageKey),
+				Active:      active,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			if _, err := s.db.ExecContext(ctx, `
+INSERT INTO dtc_products (id, slug, title, description, image_key, active, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				p.ID, p.Slug, p.Title, p.Description, p.ImageKey, p.Active, nowStr, nowStr,
+			); err != nil {
+				return Product{}, err
+			}
+			return p, nil
+		},
+		Update: func(ctx context.Context, id string, in AdminUpdateProductInput) (Product, error) {
+			row := s.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, image_key, active, created_at, updated_at
+FROM dtc_products WHERE id = ?`, id)
+			p, err := scanProduct(row)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Product{}, admin.ErrNotFound
+				}
+				return Product{}, err
+			}
+			if in.Slug != nil {
+				p.Slug = strings.ToLower(strings.TrimSpace(*in.Slug))
+			}
+			if in.Title != nil {
+				p.Title = strings.TrimSpace(*in.Title)
+			}
+			if in.Description != nil {
+				p.Description = strings.TrimSpace(*in.Description)
+			}
+			if in.ImageKey != nil {
+				p.ImageKey = strings.TrimSpace(*in.ImageKey)
+			}
+			if in.Active != nil {
+				p.Active = *in.Active
+			}
+			p.UpdatedAt = time.Now().UTC()
+			if _, err := s.db.ExecContext(ctx, `
+UPDATE dtc_products SET slug = ?, title = ?, description = ?, image_key = ?, active = ?, updated_at = ?
+WHERE id = ?`,
+				p.Slug, p.Title, p.Description, p.ImageKey, p.Active, p.UpdatedAt.Format(dtcTimeFormat), p.ID,
+			); err != nil {
+				return Product{}, err
+			}
+			return p, nil
+		},
+		Delete: func(ctx context.Context, id string) error {
+			res, err := s.db.ExecContext(ctx, `DELETE FROM dtc_products WHERE id = ?`, id)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return admin.ErrNotFound
+			}
+			return nil
+		},
+	})
+}
+
+func (s *StoreApp) registerVariantsAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[Variant, AdminCreateVariantInput, AdminUpdateVariantInput]{
+		Slug:           "variants",
+		Label:          "Variant",
+		PluralLabel:    "Variants",
+		App:            "dtc",
+		ListDisplay:    []string{"id", "product_id", "sku", "title", "price_cents", "stock_on_hand", "active"},
+		SearchFields:   []string{"sku", "title"},
+		SortFields:     []string{"created_at", "price_cents", "stock_on_hand"},
+		DefaultSort:    "-created_at",
+		ReadOnlyFields: []string{"id", "created_at", "updated_at"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[Variant], error) {
+			var total int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dtc_variants`).Scan(&total); err != nil {
+				return pagination.OffsetPage[Variant]{}, err
+			}
+			rows, err := s.db.QueryContext(ctx, `
+SELECT id, product_id, sku, title, price_cents, currency, stock_on_hand, active, created_at, updated_at
+FROM dtc_variants ORDER BY created_at DESC LIMIT ? OFFSET ?`, q.PageSize, q.Offset)
+			if err != nil {
+				return pagination.OffsetPage[Variant]{}, err
+			}
+			defer func() { _ = rows.Close() }()
+
+			items := []Variant{}
+			for rows.Next() {
+				v, scanErr := scanVariant(rows)
+				if scanErr != nil {
+					return pagination.OffsetPage[Variant]{}, scanErr
+				}
+				v.PriceDisplay = formatMoneyMinor(v.PriceCents, v.Currency)
+				items = append(items, v)
+			}
+			if err := rows.Err(); err != nil {
+				return pagination.OffsetPage[Variant]{}, err
+			}
+			return pagination.NewOffsetPage(items, total, q.Page, q.PageSize), nil
+		},
+		Get: func(ctx context.Context, id string) (Variant, error) {
+			row := s.db.QueryRowContext(ctx, `
+SELECT id, product_id, sku, title, price_cents, currency, stock_on_hand, active, created_at, updated_at
+FROM dtc_variants WHERE id = ?`, id)
+			v, err := scanVariant(row)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Variant{}, admin.ErrNotFound
+				}
+				return Variant{}, err
+			}
+			v.PriceDisplay = formatMoneyMinor(v.PriceCents, v.Currency)
+			return v, nil
+		},
+		Create: func(ctx context.Context, in AdminCreateVariantInput) (Variant, error) {
+			curCode := strings.ToUpper(strings.TrimSpace(in.Currency))
+			if curCode == "" {
+				curCode = defaultCurrency
+			}
+			if _, err := money.ParseCurrency(curCode); err != nil {
+				return Variant{}, fmt.Errorf("invalid currency %q: %w", curCode, err)
+			}
+			active := true
+			if in.Active != nil {
+				active = *in.Active
+			}
+			now := time.Now().UTC()
+			nowStr := now.Format(dtcTimeFormat)
+			v := Variant{
+				ID:             "var_" + uuid.NewString(),
+				ProductID:      strings.TrimSpace(in.ProductID),
+				SKU:            strings.ToUpper(strings.TrimSpace(in.SKU)),
+				Title:          strings.TrimSpace(in.Title),
+				PriceCents:     in.PriceCents,
+				Currency:       curCode,
+				PriceDisplay:   formatMoneyMinor(in.PriceCents, curCode),
+				StockOnHand:    in.StockOnHand,
+				AvailableStock: in.StockOnHand,
+				Active:         active,
+				CreatedAt:      now,
+				UpdatedAt:      now,
+			}
+			if _, err := s.db.ExecContext(ctx, `
+INSERT INTO dtc_variants (id, product_id, sku, title, price_cents, currency, stock_on_hand, active, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				v.ID, v.ProductID, v.SKU, v.Title, v.PriceCents, v.Currency, v.StockOnHand, v.Active, nowStr, nowStr,
+			); err != nil {
+				return Variant{}, err
+			}
+			return v, nil
+		},
+		Update: func(ctx context.Context, id string, in AdminUpdateVariantInput) (Variant, error) {
+			row := s.db.QueryRowContext(ctx, `
+SELECT id, product_id, sku, title, price_cents, currency, stock_on_hand, active, created_at, updated_at
+FROM dtc_variants WHERE id = ?`, id)
+			v, err := scanVariant(row)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Variant{}, admin.ErrNotFound
+				}
+				return Variant{}, err
+			}
+			if in.SKU != nil {
+				v.SKU = strings.ToUpper(strings.TrimSpace(*in.SKU))
+			}
+			if in.Title != nil {
+				v.Title = strings.TrimSpace(*in.Title)
+			}
+			if in.PriceCents != nil {
+				v.PriceCents = *in.PriceCents
+			}
+			if in.StockOnHand != nil {
+				v.StockOnHand = *in.StockOnHand
+			}
+			if in.Active != nil {
+				v.Active = *in.Active
+			}
+			v.UpdatedAt = time.Now().UTC()
+			v.PriceDisplay = formatMoneyMinor(v.PriceCents, v.Currency)
+			if _, err := s.db.ExecContext(ctx, `
+UPDATE dtc_variants SET sku = ?, title = ?, price_cents = ?, stock_on_hand = ?, active = ?, updated_at = ?
+WHERE id = ?`,
+				v.SKU, v.Title, v.PriceCents, v.StockOnHand, v.Active, v.UpdatedAt.Format(dtcTimeFormat), v.ID,
+			); err != nil {
+				return Variant{}, err
+			}
+			return v, nil
+		},
+		Delete: func(ctx context.Context, id string) error {
+			res, err := s.db.ExecContext(ctx, `DELETE FROM dtc_variants WHERE id = ?`, id)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return admin.ErrNotFound
+			}
+			return nil
+		},
+	})
+}
+
+func (s *StoreApp) registerPromoCodesAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[PromoCode, AdminCreatePromoInput, AdminUpdatePromoInput]{
+		Slug:        "promo_codes",
+		Label:       "Promo Code",
+		PluralLabel: "Promo Codes",
+		App:         "dtc",
+		ListDisplay: []string{"code", "kind", "value", "min_subtotal_cents", "active"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[PromoCode], error) {
+			var total int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dtc_promo_codes`).Scan(&total); err != nil {
+				return pagination.OffsetPage[PromoCode]{}, err
+			}
+			rows, err := s.db.QueryContext(ctx, `
+SELECT code, kind, value, min_subtotal_cents, active, expires_at
+FROM dtc_promo_codes ORDER BY code ASC LIMIT ? OFFSET ?`, q.PageSize, q.Offset)
+			if err != nil {
+				return pagination.OffsetPage[PromoCode]{}, err
+			}
+			defer func() { _ = rows.Close() }()
+
+			items := []PromoCode{}
+			for rows.Next() {
+				var p PromoCode
+				var expRaw sql.NullString
+				if scanErr := rows.Scan(&p.Code, &p.Kind, &p.Value, &p.MinSubtotalCents, &p.Active, &expRaw); scanErr != nil {
+					return pagination.OffsetPage[PromoCode]{}, scanErr
+				}
+				if expRaw.Valid && expRaw.String != "" {
+					if t, parseErr := time.Parse(dtcTimeFormat, expRaw.String); parseErr == nil {
+						p.ExpiresAt = &t
+					}
+				}
+				items = append(items, p)
+			}
+			if err := rows.Err(); err != nil {
+				return pagination.OffsetPage[PromoCode]{}, err
+			}
+			return pagination.NewOffsetPage(items, total, q.Page, q.PageSize), nil
+		},
+		Get: func(ctx context.Context, code string) (PromoCode, error) {
+			return s.getPromoCode(ctx, code)
+		},
+		Create: func(ctx context.Context, in AdminCreatePromoInput) (PromoCode, error) {
+			active := true
+			if in.Active != nil {
+				active = *in.Active
+			}
+			p := PromoCode{
+				Code:             strings.ToUpper(strings.TrimSpace(in.Code)),
+				Kind:             strings.TrimSpace(in.Kind),
+				Value:            in.Value,
+				MinSubtotalCents: in.MinSubtotalCents,
+				Active:           active,
+			}
+			if _, err := s.db.ExecContext(ctx, `
+INSERT INTO dtc_promo_codes (code, kind, value, min_subtotal_cents, active, expires_at)
+VALUES (?, ?, ?, ?, ?, NULL)`,
+				p.Code, p.Kind, p.Value, p.MinSubtotalCents, p.Active,
+			); err != nil {
+				return PromoCode{}, err
+			}
+			return p, nil
+		},
+		Update: func(ctx context.Context, code string, in AdminUpdatePromoInput) (PromoCode, error) {
+			p, err := s.getPromoCode(ctx, code)
+			if err != nil {
+				return PromoCode{}, err
+			}
+			if in.Kind != nil {
+				p.Kind = strings.TrimSpace(*in.Kind)
+			}
+			if in.Value != nil {
+				p.Value = *in.Value
+			}
+			if in.MinSubtotalCents != nil {
+				p.MinSubtotalCents = *in.MinSubtotalCents
+			}
+			if in.Active != nil {
+				p.Active = *in.Active
+			}
+			if _, err := s.db.ExecContext(ctx, `
+UPDATE dtc_promo_codes SET kind = ?, value = ?, min_subtotal_cents = ?, active = ?
+WHERE code = ?`,
+				p.Kind, p.Value, p.MinSubtotalCents, p.Active, p.Code,
+			); err != nil {
+				return PromoCode{}, err
+			}
+			return p, nil
+		},
+		Delete: func(ctx context.Context, code string) error {
+			res, err := s.db.ExecContext(ctx, `DELETE FROM dtc_promo_codes WHERE code = ?`, strings.ToUpper(strings.TrimSpace(code)))
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return admin.ErrNotFound
+			}
+			return nil
+		},
+	})
+}
+
+func (s *StoreApp) registerOrdersAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[Order, struct{}, AdminUpdateOrderInput]{
+		Slug:           "orders",
+		Label:          "Order",
+		PluralLabel:    "Orders",
+		App:            "dtc",
+		ListDisplay:    []string{"id", "order_number", "email", "status", "total_cents", "created_at"},
+		SearchFields:   []string{"order_number", "email"},
+		SortFields:     []string{"created_at", "status", "total_cents"},
+		DefaultSort:    "-created_at",
+		ReadOnlyFields: []string{"id", "order_number", "owner_id", "subtotal_cents", "total_cents", "created_at"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[Order], error) {
+			var total int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dtc_orders`).Scan(&total); err != nil {
+				return pagination.OffsetPage[Order]{}, err
+			}
+			rows, err := s.db.QueryContext(ctx, `
+SELECT id FROM dtc_orders ORDER BY created_at DESC LIMIT ? OFFSET ?`, q.PageSize, q.Offset)
+			if err != nil {
+				return pagination.OffsetPage[Order]{}, err
+			}
+			var ids []string
+			for rows.Next() {
+				var id string
+				if scanErr := rows.Scan(&id); scanErr != nil {
+					_ = rows.Close()
+					return pagination.OffsetPage[Order]{}, scanErr
+				}
+				ids = append(ids, id)
+			}
+			if err := rows.Close(); err != nil {
+				return pagination.OffsetPage[Order]{}, err
+			}
+			if err := rows.Err(); err != nil {
+				return pagination.OffsetPage[Order]{}, err
+			}
+
+			items := make([]Order, 0, len(ids))
+			for _, id := range ids {
+				ord, err := s.getOrderByID(ctx, id)
+				if err != nil {
+					return pagination.OffsetPage[Order]{}, err
+				}
+				items = append(items, ord)
+			}
+			return pagination.NewOffsetPage(items, total, q.Page, q.PageSize), nil
+		},
+		Get: func(ctx context.Context, id string) (Order, error) {
+			return s.getOrderByID(ctx, id)
+		},
+		Update: func(ctx context.Context, id string, in AdminUpdateOrderInput) (Order, error) {
+			ord, err := s.getOrderByID(ctx, id)
+			if err != nil {
+				return Order{}, err
+			}
+			if in.Status != nil {
+				ord.Status = strings.TrimSpace(*in.Status)
+			}
+			ord.UpdatedAt = time.Now().UTC()
+			if _, err := s.db.ExecContext(ctx, `
+UPDATE dtc_orders SET status = ?, updated_at = ? WHERE id = ?`,
+				ord.Status, ord.UpdatedAt.Format(dtcTimeFormat), ord.ID,
+			); err != nil {
+				return Order{}, err
+			}
+			return ord, nil
+		},
+	})
+}

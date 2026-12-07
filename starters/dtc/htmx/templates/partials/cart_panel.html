@@ -1,0 +1,73 @@
+{{ define "cart_panel" }}
+<section id="cart-panel" class="bf-card">
+  <h2>Cart Summary ({{ .Data.Cart.ItemCount }} items)</h2>
+
+  {{ if .Errors.Detail }}
+    <div class="bf-alert bf-alert-error" role="alert">{{ .Errors.Detail }}</div>
+  {{ end }}
+
+  {{ if .Data.Cart.Items }}
+    <ul class="bf-list">
+      {{ range .Data.Cart.Items }}
+        <li class="bf-list-item">
+          <div>
+            <strong><a href="/products/{{ .ProductSlug }}">{{ .ProductTitle }}</a></strong>
+            <div class="bf-muted">{{ .VariantTitle }} &middot; <code>{{ .SKU }}</code> &middot; {{ .UnitPriceDisplay }} each</div>
+          </div>
+          <div class="bf-row">
+            <form method="post" action="/cart/items/{{ .ID }}/qty" hx-post="/cart/items/{{ .ID }}/qty" hx-target="#cart-panel" hx-swap="outerHTML">
+              {{ csrfField $.CSRFToken }}
+              <input type="hidden" name="delta" value="-1">
+              <button type="submit" class="bf-btn bf-btn-secondary bf-btn-sm" aria-label="Decrease quantity">-</button>
+            </form>
+            <span>{{ .Quantity }}</span>
+            <form method="post" action="/cart/items/{{ .ID }}/qty" hx-post="/cart/items/{{ .ID }}/qty" hx-target="#cart-panel" hx-swap="outerHTML">
+              {{ csrfField $.CSRFToken }}
+              <input type="hidden" name="delta" value="1">
+              <button type="submit" class="bf-btn bf-btn-secondary bf-btn-sm" aria-label="Increase quantity">+</button>
+            </form>
+            <strong>{{ .LineTotalDisplay }}</strong>
+            <form method="post" action="/cart/items/{{ .ID }}/remove" hx-delete="/cart/items/{{ .ID }}" hx-target="#cart-panel" hx-swap="outerHTML">
+              {{ csrfField $.CSRFToken }}
+              <button type="submit" class="bf-btn bf-btn-danger bf-btn-sm">Remove</button>
+            </form>
+          </div>
+        </li>
+      {{ end }}
+    </ul>
+
+    <hr>
+
+    <form method="post" action="/cart/promo" hx-post="/cart/promo" hx-target="#cart-panel" hx-swap="outerHTML">
+      {{ csrfField .CSRFToken }}
+      <div class="bf-field">
+        <label for="promo-code">Promo code (try <code>WELCOME10</code>)</label>
+        <div class="bf-row">
+          <input id="promo-code" name="code" type="text" class="bf-input{{ if hasError .Errors "code" }} is-invalid{{ end }}" value="{{ .Data.PromoInput }}" placeholder="WELCOME10">
+          <button type="submit" class="bf-btn bf-btn-secondary">Apply</button>
+        </div>
+        {{ if hasError .Errors "code" }}
+          <span class="bf-field-error">{{ firstError .Errors "code" }}</span>
+        {{ end }}
+      </div>
+    </form>
+
+    <div class="bf-stack">
+      <div class="bf-row"><span>Subtotal</span><span>{{ .Data.Cart.Pricing.SubtotalDisplay }}</span></div>
+      {{ if gt .Data.Cart.Pricing.DiscountCents 0 }}
+        <div class="bf-row"><span>Discount ({{ .Data.Cart.PromoCode }})</span><span>-{{ .Data.Cart.Pricing.DiscountDisplay }}</span></div>
+      {{ end }}
+      <div class="bf-row"><span>Shipping</span><span>{{ .Data.Cart.Pricing.ShippingDisplay }}</span></div>
+      <div class="bf-row"><span>Estimated Tax</span><span>{{ .Data.Cart.Pricing.TaxDisplay }}</span></div>
+      <div class="bf-row"><strong>Total</strong><strong>{{ .Data.Cart.Pricing.TotalDisplay }}</strong></div>
+    </div>
+
+    <div class="bf-row">
+      <a href="/" class="bf-btn bf-btn-secondary">Continue shopping</a>
+      <a href="/checkout" class="bf-btn">Proceed to Checkout</a>
+    </div>
+  {{ else }}
+    <p class="bf-muted">Your cart is empty. <a href="/">Browse products</a> to get started.</p>
+  {{ end }}
+</section>
+{{ end }}

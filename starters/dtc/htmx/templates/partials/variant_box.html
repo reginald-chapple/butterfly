@@ -1,0 +1,34 @@
+{{ define "variant_box" }}
+<div id="variant-box" class="bf-card">
+  {{ with .Data.Selected }}
+    <div class="bf-row">
+      <div>
+        <h3>{{ .Title }}</h3>
+        <p class="bf-muted">SKU: <code>{{ .SKU }}</code></p>
+      </div>
+      <div>
+        <strong>{{ .PriceDisplay }}</strong>
+        {{ if gt .AvailableStock 0 }}
+          <span class="bf-badge">{{ .AvailableStock }} available</span>
+        {{ else }}
+          <span class="bf-badge">Out of stock</span>
+        {{ end }}
+      </div>
+    </div>
+
+    <form method="post" action="/cart/items" hx-post="/cart/items" hx-target="#cart-panel" hx-swap="outerHTML">
+      {{ csrfField $.CSRFToken }}
+      <input type="hidden" name="variant_id" value="{{ .ID }}">
+      <div class="bf-row">
+        <div class="bf-field">
+          <label for="add-qty">Quantity</label>
+          <input id="add-qty" class="bf-input" type="number" name="quantity" value="1" min="1" max="{{ if gt .AvailableStock 0 }}{{ .AvailableStock }}{{ else }}1{{ end }}">
+        </div>
+        <button type="submit" class="bf-btn"{{ if le .AvailableStock 0 }} disabled{{ end }}>
+          {{ if gt .AvailableStock 0 }}Add to Cart{{ else }}Sold Out{{ end }}
+        </button>
+      </div>
+    </form>
+  {{ end }}
+</div>
+{{ end }}

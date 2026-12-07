@@ -1,0 +1,26 @@
+{{ define "content" }}
+<div class="bf-container">
+  <h1>Your Orders</h1>
+  {{ if .Data.Orders }}
+    <ul class="bf-list">
+      {{ range .Data.Orders }}
+        <li class="bf-list-item">
+          <div>
+            <strong><a href="/orders/{{ .ID }}">{{ .OrderNumber }}</a></strong>
+            <div class="bf-muted">{{ .CreatedAt.Format "2006-01-02 15:04 UTC" }} &middot; {{ .Email }}</div>
+          </div>
+          <div class="bf-row">
+            <span class="bf-badge">{{ .Status }}</span>
+            <strong>{{ .TotalDisplay }}</strong>
+            <a href="/orders/{{ .ID }}" class="bf-btn bf-btn-secondary bf-btn-sm">Receipt</a>
+          </div>
+        </li>
+      {{ end }}
+    </ul>
+  {{ else }}
+    <div class="bf-card">
+      <p class="bf-muted">You haven't placed any orders yet. <a href="/">Browse the storefront</a>.</p>
+    </div>
+  {{ end }}
+</div>
+{{ end }}

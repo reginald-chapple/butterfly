@@ -1,0 +1,37 @@
+{{ define "content" }}
+<div class="bf-container">
+  <p><a href="/">&larr; Back to storefront</a></p>
+  <div class="bf-card">
+    <h1>{{ .Data.Product.Title }}</h1>
+    <p class="bf-muted">{{ .Data.Product.Description }}</p>
+
+    {{ if .Data.Product.Variants }}
+      <div class="bf-field">
+        <label>Select option</label>
+        <div class="bf-row">
+          {{ $slug := .Data.Product.Slug }}
+          {{ range .Data.Product.Variants }}
+            <button
+              type="button"
+              class="bf-btn bf-btn-secondary bf-btn-sm"
+              hx-get="/products/{{ $slug }}/variant?variant_id={{ .ID }}"
+              hx-target="#variant-box"
+              hx-swap="outerHTML"
+            >
+              {{ .Title }} ({{ .PriceDisplay }})
+            </button>
+          {{ end }}
+        </div>
+      </div>
+
+      {{ template "variant_box" . }}
+    {{ else }}
+      <p class="bf-muted">This product currently has no active variants.</p>
+    {{ end }}
+  </div>
+
+  <div id="inline-cart-drawer">
+    {{ template "cart_panel" .Data.CartPage }}
+  </div>
+</div>
+{{ end }}

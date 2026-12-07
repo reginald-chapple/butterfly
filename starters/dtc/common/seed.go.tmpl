@@ -1,0 +1,194 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/spf13/cobra"
+
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/cli"
+)
+
+const (
+	seedShopperEmail    = "shopper@example.com"
+	seedShopperPassword = "butterfly-shop-pass"
+	seedAdminEmail      = "admin@example.com"
+	seedAdminPassword   = "butterfly-admin-pass"
+	seedPromoCode       = "WELCOME10"
+)
+
+// RegisterCommands adds the idempotent `seed` CLI command creating the demo
+// customer, admin account, 4 DTC products with variants/stock, and WELCOME10.
+func (s *StoreApp) RegisterCommands(root *cobra.Command, rt *cli.Runtime) error {
+	seedCmd := &cobra.Command{
+		Use:   "seed",
+		Short: "Seed demo customer, admin, DTC catalog products, and WELCOME10 promo code (idempotent)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			e, cleanup, err := rt.StartAndDefer(cmd.Context(), cli.BuildOptions{
+				Listen:        false,
+				SkipChecks:    true,
+				EnableDB:      true,
+				LogWriter:     cmd.ErrOrStderr(),
+				FlagOverrides: map[string]any{"tasks.run_workers": false},
+			})
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+
+			flows, ok := app.Resolve[*flow.Service](e)
+			if !ok {
+				return fmt.Errorf("auth flow service not available")
+			}
+			ids, ok := app.Resolve[*identity.Store](e)
+			if !ok {
+				return fmt.Errorf("identity store not available")
+			}
+
+			if err := s.SeedDemoData(cmd.Context(), flows, ids); err != nil {
+				return err
+			}
+
+			_, err = fmt.Fprintf(
+				cmd.OutOrStdout(),
+				"Seed complete.\nCustomer login: %s / %s\nAdmin login:    %s / %s\nPromo code:     %s (10%% off)\n",
+				seedShopperEmail, seedShopperPassword,
+				seedAdminEmail, seedAdminPassword,
+				seedPromoCode,
+			)
+			return err
+		},
+	}
+
+	root.AddCommand(seedCmd)
+	return nil
+}
+
+// SeedDemoData idempotently creates demo accounts, 4 DTC products with
+// variants/stock, and the WELCOME10 promo code.
+func (s *StoreApp) SeedDemoData(ctx context.Context, flows *flow.Service, ids *identity.Store) error {
+	if flows != nil && ids != nil {
+		if _, err := flows.Register(
+			ctx,
+			seedShopperEmail,
+			seedShopperPassword,
+			map[string]any{"name": "Demo Shopper"},
+			false,
+			session.IssueOptions{},
+		); err != nil && !errors.Is(err, identity.ErrDuplicateIdentifier) {
+			return fmt.Errorf("seeding demo customer: %w", err)
+		}
+
+		if _, err := flows.CreateSuperuser(ctx, seedAdminEmail, seedAdminPassword, "Store Admin"); err != nil && !errors.Is(err, identity.ErrDuplicateIdentifier) {
+			return fmt.Errorf("seeding demo admin: %w", err)
+		}
+	}
+
+	type seedVariant struct {
+		sku        string
+		title      string
+		priceCents int64
+		stock      int64
+	}
+	type seedProduct struct {
+		slug        string
+		title       string
+		description string
+		variants    []seedVariant
+	}
+
+	catalog := []seedProduct{
+		{
+			slug:        "everyday-canvas-tote",
+			title:       "Everyday Canvas Tote",
+			description: "Heavyweight 16oz organic cotton duck canvas tote with reinforced handles and interior bottle sleeve.",
+			variants: []seedVariant{
+				{sku: "TOTE-NAT-OS", title: "Natural Canvas", priceCents: 3800, stock: 25},
+				{sku: "TOTE-CHR-OS", title: "Charcoal Waxed", priceCents: 4200, stock: 18},
+			},
+		},
+		{
+			slug:        "stoneware-pour-over-mug",
+			title:       "Stoneware Pour-Over Mug",
+			description: "Wheel-thrown ceramic mug glazed in small batches for balanced heat retention.",
+			variants: []seedVariant{
+				{sku: "MUG-CLAY-12", title: "12oz Speckled Clay", priceCents: 2800, stock: 30},
+				{sku: "MUG-SLATE-16", title: "16oz Matte Slate", priceCents: 3400, stock: 15},
+			},
+		},
+		{
+			slug:        "heavyweight-cotton-tee",
+			title:       "Heavyweight Cotton Tee",
+			description: "260gsm ring-spun combed cotton boxy tee pre-shrunk for everyday wear.",
+			variants: []seedVariant{
+				{sku: "TEE-BLK-M", title: "Washed Black / M", priceCents: 4800, stock: 20},
+				{sku: "TEE-BLK-L", title: "Washed Black / L", priceCents: 4800, stock: 20},
+				{sku: "TEE-BONE-M", title: "Warm Bone / M", priceCents: 4800, stock: 12},
+			},
+		},
+		{
+			slug:        "merino-watch-cap",
+			title:       "Merino Watch Cap",
+			description: "Soft extrafine merino wool ribbed beanie knit in a timeless double-cuff profile.",
+			variants: []seedVariant{
+				{sku: "CAP-FOR-OS", title: "Forest Green", priceCents: 3600, stock: 24},
+				{sku: "CAP-NVY-OS", title: "Deep Navy", priceCents: 3600, stock: 24},
+			},
+		},
+	}
+
+	nowStr := time.Now().UTC().Format(dtcTimeFormat)
+	for _, prod := range catalog {
+		var prodID string
+		err := s.db.QueryRowContext(ctx, `SELECT id FROM dtc_products WHERE slug = ?`, prod.slug).Scan(&prodID)
+		if errors.Is(err, sql.ErrNoRows) {
+			prodID = "prod_" + uuid.NewString()
+			if _, execErr := s.db.ExecContext(ctx, `
+INSERT INTO dtc_products (id, slug, title, description, image_key, active, created_at, updated_at)
+VALUES (?, ?, ?, ?, '', ?, ?, ?)`,
+				prodID, prod.slug, prod.title, prod.description, true, nowStr, nowStr,
+			); execErr != nil {
+				return fmt.Errorf("seeding product %s: %w", prod.slug, execErr)
+			}
+		} else if err != nil {
+			return fmt.Errorf("checking product %s: %w", prod.slug, err)
+		}
+
+		for _, v := range prod.variants {
+			var existingVar string
+			vErr := s.db.QueryRowContext(ctx, `SELECT id FROM dtc_variants WHERE sku = ?`, v.sku).Scan(&existingVar)
+			if errors.Is(vErr, sql.ErrNoRows) {
+				if _, execErr := s.db.ExecContext(ctx, `
+INSERT INTO dtc_variants (id, product_id, sku, title, price_cents, currency, stock_on_hand, active, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					"var_"+uuid.NewString(), prodID, v.sku, v.title, v.priceCents, defaultCurrency, v.stock, true, nowStr, nowStr,
+				); execErr != nil {
+					return fmt.Errorf("seeding variant %s: %w", v.sku, execErr)
+				}
+			} else if vErr != nil {
+				return fmt.Errorf("checking variant %s: %w", v.sku, vErr)
+			}
+		}
+	}
+
+	// Idempotently seed WELCOME10 promo code (10% = 1000 bps off).
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO dtc_promo_codes (code, kind, value, min_subtotal_cents, active, expires_at)
+VALUES (?, 'percent_bps', 1000, 0, ?, NULL)
+ON CONFLICT (code) DO NOTHING`,
+		seedPromoCode, true,
+	); err != nil {
+		return fmt.Errorf("seeding promo code %s: %w", seedPromoCode, err)
+	}
+
+	return nil
+}

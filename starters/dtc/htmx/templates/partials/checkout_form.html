@@ -1,0 +1,101 @@
+{{ define "checkout_form" }}
+<div id="checkout-form" class="bf-stack">
+  {{ if not .Data.Cart.Items }}
+    <div class="bf-card">
+      <p class="bf-muted">Your cart is empty. <a href="/">Return to storefront</a>.</p>
+    </div>
+  {{ else }}
+    <div class="bf-card">
+      <h2>Order Summary</h2>
+      <ul class="bf-list">
+        {{ range .Data.Cart.Items }}
+          <li class="bf-list-item">
+            <span>{{ .ProductTitle }} — {{ .VariantTitle }} &times; {{ .Quantity }}</span>
+            <strong>{{ .LineTotalDisplay }}</strong>
+          </li>
+        {{ end }}
+      </ul>
+      <div class="bf-stack">
+        <div class="bf-row"><span>Subtotal</span><span>{{ .Data.Cart.Pricing.SubtotalDisplay }}</span></div>
+        {{ if gt .Data.Cart.Pricing.DiscountCents 0 }}
+          <div class="bf-row"><span>Discount ({{ .Data.Cart.PromoCode }})</span><span>-{{ .Data.Cart.Pricing.DiscountDisplay }}</span></div>
+        {{ end }}
+        <div class="bf-row"><span>Shipping</span><span>{{ .Data.Cart.Pricing.ShippingDisplay }}</span></div>
+        <div class="bf-row"><span>Tax</span><span>{{ .Data.Cart.Pricing.TaxDisplay }}</span></div>
+        <div class="bf-row"><strong>Total</strong><strong>{{ .Data.Cart.Pricing.TotalDisplay }}</strong></div>
+      </div>
+    </div>
+
+    <div class="bf-card">
+      <h2>Shipping &amp; Payment</h2>
+
+      {{ if .Errors.Detail }}
+        <div class="bf-alert bf-alert-error" role="alert">{{ .Errors.Detail }}</div>
+      {{ end }}
+
+      <form method="post" action="/checkout" hx-post="/checkout" hx-target="#checkout-form" hx-swap="outerHTML">
+        {{ csrfField .CSRFToken }}
+
+        <div class="bf-field">
+          <label for="co-email">Email for receipt</label>
+          <input id="co-email" name="email" type="email" required class="bf-input{{ if hasError .Errors "email" }} is-invalid{{ end }}" value="{{ .Data.Form.Email }}" autocomplete="email">
+          {{ if hasError .Errors "email" }}<span class="bf-field-error">{{ firstError .Errors "email" }}</span>{{ end }}
+        </div>
+
+        <div class="bf-field">
+          <label for="co-name">Full name</label>
+          <input id="co-name" name="full_name" type="text" required class="bf-input{{ if hasError .Errors "shipping_address.full_name" }} is-invalid{{ end }}" value="{{ .Data.Form.FullName }}" autocomplete="name">
+          {{ if hasError .Errors "shipping_address.full_name" }}<span class="bf-field-error">{{ firstError .Errors "shipping_address.full_name" }}</span>{{ end }}
+        </div>
+
+        <div class="bf-field">
+          <label for="co-line1">Street address</label>
+          <input id="co-line1" name="line1" type="text" required class="bf-input{{ if hasError .Errors "shipping_address.line1" }} is-invalid{{ end }}" value="{{ .Data.Form.Line1 }}" autocomplete="address-line1">
+          {{ if hasError .Errors "shipping_address.line1" }}<span class="bf-field-error">{{ firstError .Errors "shipping_address.line1" }}</span>{{ end }}
+        </div>
+
+        <div class="bf-field">
+          <label for="co-line2">Apartment / Suite (optional)</label>
+          <input id="co-line2" name="line2" type="text" class="bf-input" value="{{ .Data.Form.Line2 }}" autocomplete="address-line2">
+        </div>
+
+        <div class="bf-row">
+          <div class="bf-field">
+            <label for="co-city">City</label>
+            <input id="co-city" name="city" type="text" required class="bf-input{{ if hasError .Errors "shipping_address.city" }} is-invalid{{ end }}" value="{{ .Data.Form.City }}">
+            {{ if hasError .Errors "shipping_address.city" }}<span class="bf-field-error">{{ firstError .Errors "shipping_address.city" }}</span>{{ end }}
+          </div>
+          <div class="bf-field">
+            <label for="co-state">State / Region</label>
+            <input id="co-state" name="state" type="text" required class="bf-input{{ if hasError .Errors "shipping_address.state" }} is-invalid{{ end }}" value="{{ .Data.Form.State }}">
+            {{ if hasError .Errors "shipping_address.state" }}<span class="bf-field-error">{{ firstError .Errors "shipping_address.state" }}</span>{{ end }}
+          </div>
+          <div class="bf-field">
+            <label for="co-postal">Postal code</label>
+            <input id="co-postal" name="postal_code" type="text" required class="bf-input{{ if hasError .Errors "shipping_address.postal_code" }} is-invalid{{ end }}" value="{{ .Data.Form.PostalCode }}">
+            {{ if hasError .Errors "shipping_address.postal_code" }}<span class="bf-field-error">{{ firstError .Errors "shipping_address.postal_code" }}</span>{{ end }}
+          </div>
+          <div class="bf-field">
+            <label for="co-country">Country (2-letter)</label>
+            <input id="co-country" name="country" type="text" required maxlength="2" class="bf-input{{ if hasError .Errors "shipping_address.country" }} is-invalid{{ end }}" value="{{ .Data.Form.Country }}">
+            {{ if hasError .Errors "shipping_address.country" }}<span class="bf-field-error">{{ firstError .Errors "shipping_address.country" }}</span>{{ end }}
+          </div>
+        </div>
+
+        {{ if .Data.IsDevGateway }}
+          <div class="bf-field">
+            <label for="co-payment">DevGateway Test Card</label>
+            <select id="co-payment" name="payment_token" class="bf-select">
+              <option value="tok_ok"{{ if ne .Data.Form.PaymentToken "tok_decline" }} selected{{ end }}>Test Card — Approve (tok_ok)</option>
+              <option value="tok_decline"{{ if eq .Data.Form.PaymentToken "tok_decline" }} selected{{ end }}>Test Card — Simulate Decline (tok_decline)</option>
+            </select>
+            {{ if hasError .Errors "payment_token" }}<span class="bf-field-error">{{ firstError .Errors "payment_token" }}</span>{{ end }}
+          </div>
+        {{ end }}
+
+        <button type="submit" class="bf-btn">Place Order ({{ .Data.Cart.Pricing.TotalDisplay }})</button>
+      </form>
+    </div>
+  {{ end }}
+</div>
+{{ end }}

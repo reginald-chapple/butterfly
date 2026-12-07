@@ -1,0 +1,16 @@
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"[[ .ButterflyModule ]]/cli"
+)
+
+func main() {
+	root := cli.New(AppCLIOptions(nil))
+	if err := root.Execute(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}

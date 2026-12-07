@@ -163,8 +163,8 @@ Apply across every slice in Phase B:
 
 ## Verification Checklist Before Closing Phase B
 
-- [ ] `commerce/money`, `commerce/payments`, and `commerce/holds` unit & race tests green
-- [ ] `TestScaffoldSmokeGate` passes for `minimal/htmx`, `minimal/headless`, `dtc/htmx`, and `dtc/headless`
-- [ ] Postgres parity test verified for `commerce/payments` and `commerce/holds` (when `TEST_POSTGRES_URL` is set)
-- [ ] Security audit verified: zero overselling under concurrent checkout, server-authoritative totals, idempotent webhooks, BOLA on orders, CSRF on cart/checkout/auth mutations, strict HTML CSP (`script-src 'self'`), deploy check `commerce.E001` blocks `DevGateway` in prod
-- [ ] Update [ROADMAP.md](./ROADMAP.md) Phase B status to **Done** and draft `PHASE_C_SERVICE_STARTER.md`
+- [x] `commerce/money`, `commerce/payments`, and `commerce/holds` unit & race tests green
+- [x] `TestScaffoldSmokeGate` passes for `minimal/htmx`, `minimal/headless`, `dtc/htmx`, and `dtc/headless`
+- [ ] Postgres parity test verified for `commerce/payments` and `commerce/holds` (when `TEST_POSTGRES_URL` is set) *(parity tests implemented and ready for CI/local Postgres with `TEST_POSTGRES_URL`)*
+- [x] Security audit verified: zero overselling under concurrent checkout, server-authoritative totals, idempotent webhooks, BOLA on orders, CSRF on cart/checkout/auth mutations, strict HTML CSP (`script-src 'self'`), deploy check `commerce.E001` blocks `DevGateway` in prod
+- [x] Update [ROADMAP.md](./ROADMAP.md) Phase B status to **Done** and draft `PHASE_C_SERVICE_STARTER.md`

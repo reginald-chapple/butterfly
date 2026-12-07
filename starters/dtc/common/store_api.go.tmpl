@@ -1,0 +1,369 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/storage"
+)
+
+type cartContextKey struct{}
+
+// HealthResponse is returned by GET /healthz.
+type HealthResponse struct {
+	Status string `json:"status"`
+}
+
+// ListProductsRequest holds query parameters for GET /api/v1/products.
+type ListProductsRequest struct {
+	Query string `query:"q"`
+}
+
+// ListProductsResponse wraps the catalog list.
+type ListProductsResponse struct {
+	Items []Product `json:"items"`
+}
+
+// ProductSlugRequest holds the path slug for GET /api/v1/products/{slug}.
+type ProductSlugRequest struct {
+	Slug string `path:"slug" validate:"required"`
+}
+
+// PresignImageUploadRequest requests a presigned PUT URL for product media.
+type PresignImageUploadRequest struct {
+	Slug        string `path:"slug" validate:"required"`
+	Filename    string `json:"filename" validate:"required,min=1,max=160"`
+	ContentType string `json:"content_type,omitempty"`
+}
+
+// PresignImageUploadResponse returns the upload target and storage object key.
+type PresignImageUploadResponse struct {
+	Key    string                `json:"key"`
+	Upload *storage.PresignedURL `json:"upload"`
+}
+
+// AddCartItemRequest adds a variant quantity to the active cart.
+type AddCartItemRequest struct {
+	VariantID string `json:"variant_id" validate:"required"`
+	Quantity  int64  `json:"quantity" validate:"required,min=1,max=99"`
+}
+
+// UpdateCartItemRequest updates a cart item's quantity.
+type UpdateCartItemRequest struct {
+	ID       string `path:"id" validate:"required"`
+	Quantity int64  `json:"quantity" validate:"min=0,max=99"`
+}
+
+// CartItemIDRequest identifies a cart line item by path ID.
+type CartItemIDRequest struct {
+	ID string `path:"id" validate:"required"`
+}
+
+// ApplyPromoRequest applies or clears a promotional code.
+type ApplyPromoRequest struct {
+	Code string `json:"code"`
+}
+
+// ListOrdersResponse wraps the authenticated customer's orders.
+type ListOrdersResponse struct {
+	Items []Order `json:"items"`
+}
+
+// OrderIDRequest holds the order ID path parameter.
+type OrderIDRequest struct {
+	ID string `path:"id" validate:"required"`
+}
+
+// RegisterRoutes mounts /healthz, the pure headless /api/v1/* commerce JSON
+// API, and any template-specific storefront routes (no-op for headless, HTMX
+// storefront for htmx).
+func (s *StoreApp) RegisterRoutes(r *api.Router) error {
+	if err := api.Get(r, "/healthz", func(context.Context, api.Empty) (HealthResponse, error) {
+		return HealthResponse{Status: "ok"}, nil
+	},
+		api.WithName("healthz"),
+		api.WithSummary("Liveness and readiness probe"),
+		api.WithTags("system"),
+	); err != nil {
+		return err
+	}
+
+	v1 := r.Group("/api/v1")
+
+	// Public catalog endpoints.
+	if err := api.Get(v1, "/products", s.handleListProductsAPI,
+		api.WithName("products.list"),
+		api.WithSummary("List active storefront products with live variant availability"),
+		api.WithTags("catalog"),
+	); err != nil {
+		return err
+	}
+	if err := api.Get(v1, "/products/{slug}", s.handleGetProductAPI,
+		api.WithName("products.get"),
+		api.WithSummary("Retrieve a product and its live variants by slug"),
+		api.WithTags("catalog"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(v1, "/products/{slug}/image-upload", s.handlePresignImageUploadAPI,
+		api.WithName("products.presign_image"),
+		api.WithSummary("Generate a presigned upload URL for a product image (staff only)"),
+		api.WithTags("catalog"),
+		api.WithRouteMiddleware(session.RequireAuth()),
+	); err != nil {
+		return err
+	}
+
+	// Cart and checkout endpoints support both signed guest cookies/tokens and authenticated sessions.
+	cartGroup := v1.Group("", s.guestCartMiddleware())
+
+	if err := api.Get(cartGroup, "/cart", s.handleGetCartAPI,
+		api.WithName("cart.get"),
+		api.WithSummary("Get the current shopper cart with server-computed pricing"),
+		api.WithTags("cart"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(cartGroup, "/cart/items", s.handleAddCartItemAPI,
+		api.WithName("cart.items.add"),
+		api.WithSummary("Add a product variant to the cart"),
+		api.WithTags("cart"),
+		api.WithStatus(http.StatusCreated),
+	); err != nil {
+		return err
+	}
+	if err := api.Patch(cartGroup, "/cart/items/{id}", s.handleUpdateCartItemAPI,
+		api.WithName("cart.items.update"),
+		api.WithSummary("Update cart item quantity (0 removes the item)"),
+		api.WithTags("cart"),
+	); err != nil {
+		return err
+	}
+	if err := api.Delete(cartGroup, "/cart/items/{id}", s.handleDeleteCartItemAPI,
+		api.WithName("cart.items.delete"),
+		api.WithSummary("Remove an item from the cart"),
+		api.WithTags("cart"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(cartGroup, "/cart/promo", s.handleApplyPromoAPI,
+		api.WithName("cart.promo.apply"),
+		api.WithSummary("Apply or clear a promotional code on the cart"),
+		api.WithTags("cart"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(cartGroup, "/checkout", s.handleCheckoutAPI,
+		api.WithName("checkout.create"),
+		api.WithSummary("Create an order, acquire atomic inventory holds, and initiate payment"),
+		api.WithTags("checkout"),
+		api.WithStatus(http.StatusCreated),
+	); err != nil {
+		return err
+	}
+
+	// Payment provider webhooks verify raw body signatures directly.
+	if err := v1.HandleFunc(http.MethodPost, "/payments/webhook/{provider}", s.handlePaymentWebhookAPI,
+		api.WithName("payments.webhook"),
+		api.WithSummary("Receive signed, idempotent payment provider webhook events"),
+		api.WithTags("payments"),
+	); err != nil {
+		return err
+	}
+
+	// Authenticated order history with strict owner-or-staff BOLA enforcement.
+	ordersGroup := v1.Group("", session.RequireAuth())
+	if err := api.Get(ordersGroup, "/orders", s.handleListOrdersAPI,
+		api.WithName("orders.list"),
+		api.WithSummary("List the authenticated customer's orders"),
+		api.WithTags("orders"),
+	); err != nil {
+		return err
+	}
+	if err := api.Get(ordersGroup, "/orders/{id}", s.handleGetOrderAPI,
+		api.WithName("orders.get"),
+		api.WithSummary("Retrieve an order by ID (owner or staff only)"),
+		api.WithTags("orders"),
+	); err != nil {
+		return err
+	}
+
+	return s.registerWebRoutes(r)
+}
+
+func (s *StoreApp) guestCartMiddleware() api.Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			actor := s.resolveCartActor(w, r)
+			ctx := context.WithValue(r.Context(), cartContextKey{}, actor)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+func (s *StoreApp) resolveCartActor(w http.ResponseWriter, r *http.Request) cartActor {
+	var actor cartActor
+	if id, ok := session.IdentityFromContext(r.Context()); ok && id != nil {
+		actor.ownerID = id.ID
+	}
+
+	var signed string
+	if hdr := strings.TrimSpace(r.Header.Get(guestCartHeader)); hdr != "" {
+		signed = hdr
+	} else if ck, err := r.Cookie(guestCartCookie); err == nil {
+		signed = strings.TrimSpace(ck.Value)
+	}
+
+	if hash, ok := s.VerifyGuestCartToken(signed); ok {
+		actor.guestTokenHash = hash
+		actor.signedGuestTok = signed
+	}
+
+	if actor.ownerID == "" && actor.guestTokenHash == "" {
+		if tok, hash, err := s.MintGuestCartToken(); err == nil {
+			actor.signedGuestTok = tok
+			actor.guestTokenHash = hash
+			s.setGuestCartCookie(w, tok)
+			w.Header().Set(guestCartHeader, tok)
+		}
+	}
+	return actor
+}
+
+func (s *StoreApp) setGuestCartCookie(w http.ResponseWriter, signedToken string) {
+	if w == nil || signedToken == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     guestCartCookie,
+		Value:    signedToken,
+		Path:     "/",
+		MaxAge:   int((30 * 24 * time.Hour).Seconds()),
+		HttpOnly: true,
+		Secure:   s.cookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *StoreApp) clearGuestCartCookie(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     guestCartCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+		HttpOnly: true,
+		Secure:   s.cookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func cartActorFromContext(ctx context.Context) cartActor {
+	if v, ok := ctx.Value(cartContextKey{}).(cartActor); ok {
+		return v
+	}
+	if id, ok := session.IdentityFromContext(ctx); ok && id != nil {
+		return cartActor{ownerID: id.ID}
+	}
+	return cartActor{}
+}
+
+func (s *StoreApp) handleListProductsAPI(ctx context.Context, req ListProductsRequest) (ListProductsResponse, error) {
+	items, err := s.ListProducts(ctx, req.Query)
+	if err != nil {
+		return ListProductsResponse{}, err
+	}
+	return ListProductsResponse{Items: items}, nil
+}
+
+func (s *StoreApp) handleGetProductAPI(ctx context.Context, req ProductSlugRequest) (Product, error) {
+	return s.GetProductBySlug(ctx, req.Slug)
+}
+
+func (s *StoreApp) handlePresignImageUploadAPI(ctx context.Context, req PresignImageUploadRequest) (PresignImageUploadResponse, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return PresignImageUploadResponse{}, api.Unauthorized("authentication required")
+	}
+	if !actor.IsStaff && !actor.IsSuperuser {
+		return PresignImageUploadResponse{}, api.Forbidden("staff privileges required to upload product media")
+	}
+	upload, key, err := s.PresignProductImageUpload(ctx, req.Slug, req.Filename, req.ContentType)
+	if err != nil {
+		return PresignImageUploadResponse{}, err
+	}
+	return PresignImageUploadResponse{Key: key, Upload: upload}, nil
+}
+
+func (s *StoreApp) handleGetCartAPI(ctx context.Context, _ api.Empty) (CartView, error) {
+	return s.GetCartView(ctx, cartActorFromContext(ctx))
+}
+
+func (s *StoreApp) handleAddCartItemAPI(ctx context.Context, req AddCartItemRequest) (CartView, error) {
+	return s.AddCartItem(ctx, cartActorFromContext(ctx), req.VariantID, req.Quantity)
+}
+
+func (s *StoreApp) handleUpdateCartItemAPI(ctx context.Context, req UpdateCartItemRequest) (CartView, error) {
+	return s.UpdateCartItem(ctx, cartActorFromContext(ctx), req.ID, req.Quantity)
+}
+
+func (s *StoreApp) handleDeleteCartItemAPI(ctx context.Context, req CartItemIDRequest) (CartView, error) {
+	return s.RemoveCartItem(ctx, cartActorFromContext(ctx), req.ID)
+}
+
+func (s *StoreApp) handleApplyPromoAPI(ctx context.Context, req ApplyPromoRequest) (CartView, error) {
+	return s.ApplyPromoCode(ctx, cartActorFromContext(ctx), req.Code)
+}
+
+func (s *StoreApp) handleCheckoutAPI(ctx context.Context, req CheckoutInput) (CheckoutResult, error) {
+	return s.Checkout(ctx, cartActorFromContext(ctx), req)
+}
+
+func (s *StoreApp) handlePaymentWebhookAPI(w http.ResponseWriter, r *http.Request) {
+	provider := r.PathValue("provider")
+	event, err := s.ProcessWebhook(r.Context(), provider, r)
+	if err != nil {
+		var prob *api.Problem
+		if !errors.As(err, &prob) {
+			prob = api.InternalServerError()
+		}
+		api.WriteProblem(w, r, prob)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"received": true,
+		"event_id": event.ID,
+		"type":     event.Type,
+	})
+}
+
+func (s *StoreApp) handleListOrdersAPI(ctx context.Context, _ api.Empty) (ListOrdersResponse, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok {
+		return ListOrdersResponse{}, api.Unauthorized("authentication required")
+	}
+	items, err := s.ListOrdersForActor(ctx, actor)
+	if err != nil {
+		return ListOrdersResponse{}, err
+	}
+	return ListOrdersResponse{Items: items}, nil
+}
+
+func (s *StoreApp) handleGetOrderAPI(ctx context.Context, req OrderIDRequest) (Order, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok {
+		return Order{}, api.Unauthorized("authentication required")
+	}
+	return s.GetOrderForActor(ctx, actor, req.ID)
+}

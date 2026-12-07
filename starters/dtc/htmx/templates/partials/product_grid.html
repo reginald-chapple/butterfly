@@ -1,0 +1,29 @@
+{{ define "product_grid" }}
+<div id="product-grid" class="bf-stack">
+  {{ if .Data.Products }}
+    {{ range .Data.Products }}
+      <article class="bf-card">
+        <div class="bf-row">
+          <div>
+            <h2><a href="/products/{{ .Slug }}">{{ .Title }}</a></h2>
+            <p class="bf-muted">{{ .Description }}</p>
+          </div>
+          <div class="bf-stack">
+            <strong>{{ .PriceDisplay }}</strong>
+            {{ if gt .TotalAvailable 0 }}
+              <span class="bf-badge">{{ .TotalAvailable }} in stock</span>
+            {{ else }}
+              <span class="bf-badge">Sold out</span>
+            {{ end }}
+            <a href="/products/{{ .Slug }}" class="bf-btn bf-btn-sm">View options</a>
+          </div>
+        </div>
+      </article>
+    {{ end }}
+  {{ else }}
+    <div class="bf-card">
+      <p class="bf-muted">No products matched "{{ .Data.Query }}". <a href="/">View all products</a>.</p>
+    </div>
+  {{ end }}
+</div>
+{{ end }}

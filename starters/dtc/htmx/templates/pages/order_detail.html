@@ -1,0 +1,48 @@
+{{ define "content" }}
+<div class="bf-container">
+  <div class="bf-card">
+    <div class="bf-row">
+      <div>
+        <h1>Order {{ .Data.Order.OrderNumber }}</h1>
+        <p class="bf-muted">Receipt sent to {{ .Data.Order.Email }}</p>
+      </div>
+      <span class="bf-badge">{{ .Data.Order.Status }}</span>
+    </div>
+
+    <h2>Items</h2>
+    <ul class="bf-list">
+      {{ range .Data.Order.Items }}
+        <li class="bf-list-item">
+          <div>
+            <strong>{{ .TitleSnapshot }}</strong>
+            <div class="bf-muted">SKU: <code>{{ .SKUSnapshot }}</code> &middot; {{ .UnitPriceDisplay }} &times; {{ .Quantity }}</div>
+          </div>
+          <strong>{{ .LineTotalDisplay }}</strong>
+        </li>
+      {{ end }}
+    </ul>
+
+    <div class="bf-stack">
+      <div class="bf-row"><span>Subtotal</span><span>{{ .Data.Order.SubtotalDisplay }}</span></div>
+      {{ if gt .Data.Order.DiscountCents 0 }}
+        <div class="bf-row"><span>Discount</span><span>-{{ .Data.Order.DiscountDisplay }}</span></div>
+      {{ end }}
+      <div class="bf-row"><span>Shipping</span><span>{{ .Data.Order.ShippingDisplay }}</span></div>
+      <div class="bf-row"><span>Tax</span><span>{{ .Data.Order.TaxDisplay }}</span></div>
+      <div class="bf-row"><strong>Total Paid</strong><strong>{{ .Data.Order.TotalDisplay }}</strong></div>
+    </div>
+
+    <h2>Shipping To</h2>
+    <p class="bf-muted">
+      {{ .Data.Order.ShippingAddress.FullName }}<br>
+      {{ .Data.Order.ShippingAddress.Line1 }}{{ if .Data.Order.ShippingAddress.Line2 }}, {{ .Data.Order.ShippingAddress.Line2 }}{{ end }}<br>
+      {{ .Data.Order.ShippingAddress.City }}, {{ .Data.Order.ShippingAddress.State }} {{ .Data.Order.ShippingAddress.PostalCode }} {{ .Data.Order.ShippingAddress.Country }}
+    </p>
+
+    <div class="bf-row">
+      <a href="/" class="bf-btn">Continue Shopping</a>
+      {{ if .Authenticated }}<a href="/orders" class="bf-btn bf-btn-secondary">All Orders</a>{{ end }}
+    </div>
+  </div>
+</div>
+{{ end }}

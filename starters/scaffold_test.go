@@ -29,9 +29,11 @@ func TestRegistryListAndGet(t *testing.T) {
 	t.Parallel()
 
 	list := starters.List()
-	require.NotEmpty(t, list)
+	require.GreaterOrEqual(t, len(list), 2)
 	assert.Equal(t, "minimal", list[0].Name)
 	assert.Equal(t, 0, list[0].Level)
+	assert.Equal(t, "dtc", list[1].Name)
+	assert.Equal(t, 1, list[1].Level)
 
 	got, err := starters.Get("MINIMAL")
 	require.NoError(t, err)
@@ -39,6 +41,13 @@ func TestRegistryListAndGet(t *testing.T) {
 	assert.True(t, got.SupportsTemplate(starters.TemplateHTMX))
 	assert.True(t, got.SupportsTemplate(starters.TemplateHeadless))
 	assert.False(t, got.SupportsTemplate("nonexistent"))
+
+	gotDTC, err := starters.Get("DTC")
+	require.NoError(t, err)
+	assert.Equal(t, "dtc", gotDTC.Name)
+	assert.Equal(t, 1, gotDTC.Level)
+	assert.True(t, gotDTC.SupportsTemplate(starters.TemplateHTMX))
+	assert.True(t, gotDTC.SupportsTemplate(starters.TemplateHeadless))
 
 	_, err = starters.Get("does-not-exist")
 	assert.ErrorIs(t, err, starters.ErrUnknownStarter)

@@ -1,0 +1,132 @@
+package main
+
+import (
+	"[[ .ButterflyModule ]]/commerce/holds"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/db/migrate"
+)
+
+// RegisterMigrations registers the reusable Butterfly commerce primitive
+// migrations (payments + holds) and the project-owned DTC storefront schema.
+// All DDL statements are compatible with both SQLite WAL and PostgreSQL.
+func (s *StoreApp) RegisterMigrations(r *migrate.Registry) error {
+	return r.Register(
+		payments.Migration(),
+		holds.Migration(),
+		migrate.Migration{
+			App:         "dtc",
+			ID:          "0001_initial",
+			Description: "create dtc storefront catalog, cart, promo, and order tables",
+			Dependencies: []migrate.Key{
+				{App: "auth", ID: "0002_identity"},
+				{App: payments.MigrationAppName, ID: "0001_initial"},
+				{App: holds.MigrationAppName, ID: "0001_initial"},
+			},
+			UpSQL: migrate.SQL{
+				Shared: `
+CREATE TABLE IF NOT EXISTS dtc_products (
+	id          TEXT    PRIMARY KEY,
+	slug        TEXT    NOT NULL UNIQUE,
+	title       TEXT    NOT NULL,
+	description TEXT    NOT NULL DEFAULT '',
+	image_key   TEXT    NOT NULL DEFAULT '',
+	active      BOOLEAN NOT NULL DEFAULT TRUE,
+	created_at  TEXT    NOT NULL,
+	updated_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dtc_products_active_created ON dtc_products (active, created_at);
+
+CREATE TABLE IF NOT EXISTS dtc_variants (
+	id            TEXT    PRIMARY KEY,
+	product_id    TEXT    NOT NULL REFERENCES dtc_products(id) ON DELETE CASCADE,
+	sku           TEXT    NOT NULL UNIQUE,
+	title         TEXT    NOT NULL,
+	price_cents   BIGINT  NOT NULL,
+	currency      TEXT    NOT NULL DEFAULT 'USD',
+	stock_on_hand BIGINT  NOT NULL DEFAULT 0,
+	active        BOOLEAN NOT NULL DEFAULT TRUE,
+	created_at    TEXT    NOT NULL,
+	updated_at    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dtc_variants_product ON dtc_variants (product_id, active);
+
+CREATE TABLE IF NOT EXISTS dtc_carts (
+	id               TEXT PRIMARY KEY,
+	owner_id         TEXT REFERENCES auth_identities(id) ON DELETE CASCADE,
+	guest_token_hash TEXT UNIQUE,
+	promo_code       TEXT NOT NULL DEFAULT '',
+	created_at       TEXT NOT NULL,
+	updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dtc_carts_owner ON dtc_carts (owner_id);
+
+CREATE TABLE IF NOT EXISTS dtc_cart_items (
+	id         TEXT   PRIMARY KEY,
+	cart_id    TEXT   NOT NULL REFERENCES dtc_carts(id) ON DELETE CASCADE,
+	variant_id TEXT   NOT NULL REFERENCES dtc_variants(id) ON DELETE CASCADE,
+	quantity   BIGINT NOT NULL,
+	created_at TEXT   NOT NULL,
+	updated_at TEXT   NOT NULL,
+	UNIQUE (cart_id, variant_id)
+);
+CREATE INDEX IF NOT EXISTS idx_dtc_cart_items_cart ON dtc_cart_items (cart_id);
+
+CREATE TABLE IF NOT EXISTS dtc_promo_codes (
+	code               TEXT    PRIMARY KEY,
+	kind               TEXT    NOT NULL,
+	value              BIGINT  NOT NULL,
+	min_subtotal_cents BIGINT  NOT NULL DEFAULT 0,
+	active             BOOLEAN NOT NULL DEFAULT TRUE,
+	expires_at         TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dtc_orders (
+	id                    TEXT   PRIMARY KEY,
+	order_number          TEXT   NOT NULL UNIQUE,
+	owner_id              TEXT   REFERENCES auth_identities(id) ON DELETE SET NULL,
+	email                 TEXT   NOT NULL,
+	status                TEXT   NOT NULL,
+	currency              TEXT   NOT NULL,
+	subtotal_cents        BIGINT NOT NULL,
+	discount_cents        BIGINT NOT NULL DEFAULT 0,
+	tax_cents             BIGINT NOT NULL DEFAULT 0,
+	shipping_cents        BIGINT NOT NULL DEFAULT 0,
+	total_cents           BIGINT NOT NULL,
+	shipping_address_json TEXT   NOT NULL DEFAULT '{}',
+	payment_provider      TEXT   NOT NULL DEFAULT '',
+	payment_intent_id     TEXT   NOT NULL DEFAULT '',
+	hold_ids_json         TEXT   NOT NULL DEFAULT '[]',
+	created_at            TEXT   NOT NULL,
+	updated_at            TEXT   NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dtc_orders_owner_created ON dtc_orders (owner_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_dtc_orders_status ON dtc_orders (status);
+CREATE INDEX IF NOT EXISTS idx_dtc_orders_intent ON dtc_orders (payment_intent_id);
+
+CREATE TABLE IF NOT EXISTS dtc_order_items (
+	id               TEXT   PRIMARY KEY,
+	order_id         TEXT   NOT NULL REFERENCES dtc_orders(id) ON DELETE CASCADE,
+	variant_id       TEXT   NOT NULL,
+	sku_snapshot     TEXT   NOT NULL,
+	title_snapshot   TEXT   NOT NULL,
+	unit_price_cents BIGINT NOT NULL,
+	quantity         BIGINT NOT NULL,
+	line_total_cents BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dtc_order_items_order ON dtc_order_items (order_id);
+`,
+			},
+			DownSQL: migrate.SQL{
+				Shared: `
+DROP TABLE IF EXISTS dtc_order_items;
+DROP TABLE IF EXISTS dtc_orders;
+DROP TABLE IF EXISTS dtc_promo_codes;
+DROP TABLE IF EXISTS dtc_cart_items;
+DROP TABLE IF EXISTS dtc_carts;
+DROP TABLE IF EXISTS dtc_variants;
+DROP TABLE IF EXISTS dtc_products;
+`,
+			},
+		},
+	)
+}

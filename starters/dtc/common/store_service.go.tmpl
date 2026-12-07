@@ -1,0 +1,1831 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"[[ .ButterflyModule ]]/admin"
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/checks"
+	"[[ .ButterflyModule ]]/cli"
+	"[[ .ButterflyModule ]]/commerce/holds"
+	"[[ .ButterflyModule ]]/commerce/money"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/db"
+	"[[ .ButterflyModule ]]/db/migrate"
+	"[[ .ButterflyModule ]]/mail"
+	"[[ .ButterflyModule ]]/signing"
+	"[[ .ButterflyModule ]]/storage"
+	"[[ .ButterflyModule ]]/tasks"
+)
+
+const (
+	dtcTimeFormat      = "2006-01-02T15:04:05.000000000Z"
+	guestCartCookie    = "bf_cart"
+	guestCartHeader    = "X-Cart-Token"
+	guestCartSalt      = "butterfly.dtc.guest_cart"
+	defaultHoldTTL     = 15 * time.Minute
+	defaultCurrency    = "USD"
+	defaultTaxBps      = int64(825)  // 8.25%
+	defaultShippingAmt = int64(795)  // $7.95 flat shipping
+	defaultFreeShipMin = int64(7500) // free shipping at $75.00+
+	maxCartItemQty     = int64(99)
+)
+
+// Product represents a catalog item with its active variants.
+type Product struct {
+	ID             string    `json:"id"`
+	Slug           string    `json:"slug" validate:"required,min=1,max=120"`
+	Title          string    `json:"title" validate:"required,min=1,max=160"`
+	Description    string    `json:"description"`
+	ImageKey       string    `json:"image_key,omitempty"`
+	ImageURL       string    `json:"image_url,omitempty"`
+	Active         bool      `json:"active"`
+	MinPriceCents  int64     `json:"min_price_cents"`
+	MaxPriceCents  int64     `json:"max_price_cents"`
+	PriceDisplay   string    `json:"price_display"`
+	TotalAvailable int64     `json:"total_available"`
+	Variants       []Variant `json:"variants,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// Variant represents a purchasable SKU under a Product.
+type Variant struct {
+	ID             string    `json:"id"`
+	ProductID      string    `json:"product_id"`
+	SKU            string    `json:"sku"`
+	Title          string    `json:"title"`
+	PriceCents     int64     `json:"price_cents"`
+	Currency       string    `json:"currency"`
+	PriceDisplay   string    `json:"price_display"`
+	StockOnHand    int64     `json:"stock_on_hand"`
+	AvailableStock int64     `json:"available_stock"`
+	Active         bool      `json:"active"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// PromoCode represents a server-side promotional discount code.
+type PromoCode struct {
+	Code             string     `json:"code"`
+	Kind             string     `json:"kind"` // "percent_bps" or "fixed_cents"
+	Value            int64      `json:"value"`
+	MinSubtotalCents int64      `json:"min_subtotal_cents"`
+	Active           bool       `json:"active"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+}
+
+// CartItemView is a single priced line item in a CartView.
+type CartItemView struct {
+	ID               string `json:"id"`
+	VariantID        string `json:"variant_id"`
+	ProductSlug      string `json:"product_slug"`
+	ProductTitle     string `json:"product_title"`
+	VariantTitle     string `json:"variant_title"`
+	SKU              string `json:"sku"`
+	Quantity         int64  `json:"quantity"`
+	UnitPriceCents   int64  `json:"unit_price_cents"`
+	UnitPriceDisplay string `json:"unit_price_display"`
+	LineTotalCents   int64  `json:"line_total_cents"`
+	LineTotalDisplay string `json:"line_total_display"`
+	AvailableStock   int64  `json:"available_stock"`
+}
+
+// CartPricing holds exact server-computed totals produced via commerce/money.
+type CartPricing struct {
+	Currency        string `json:"currency"`
+	SubtotalCents   int64  `json:"subtotal_cents"`
+	SubtotalDisplay string `json:"subtotal_display"`
+	DiscountCents   int64  `json:"discount_cents"`
+	DiscountDisplay string `json:"discount_display"`
+	ShippingCents   int64  `json:"shipping_cents"`
+	ShippingDisplay string `json:"shipping_display"`
+	TaxCents        int64  `json:"tax_cents"`
+	TaxDisplay      string `json:"tax_display"`
+	TotalCents      int64  `json:"total_cents"`
+	TotalDisplay    string `json:"total_display"`
+}
+
+// CartView represents the shopper's active cart with server-authoritative pricing.
+type CartView struct {
+	ID         string         `json:"id"`
+	PromoCode  string         `json:"promo_code,omitempty"`
+	ItemCount  int64          `json:"item_count"`
+	Items      []CartItemView `json:"items"`
+	Pricing    CartPricing    `json:"pricing"`
+	GuestToken string         `json:"guest_token,omitempty"`
+}
+
+// ShippingAddress captures the customer's delivery address.
+type ShippingAddress struct {
+	FullName   string `json:"full_name" validate:"required,min=1,max=120"`
+	Line1      string `json:"line1" validate:"required,min=1,max=160"`
+	Line2      string `json:"line2,omitempty" validate:"max=160"`
+	City       string `json:"city" validate:"required,min=1,max=80"`
+	State      string `json:"state" validate:"required,min=1,max=80"`
+	PostalCode string `json:"postal_code" validate:"required,min=1,max=32"`
+	Country    string `json:"country" validate:"required,min=2,max=2"`
+}
+
+// CheckoutInput is the strict client checkout payload. Prices and totals are
+// intentionally absent and always computed server-side from catalog variants.
+type CheckoutInput struct {
+	Email           string          `json:"email" validate:"required,email"`
+	ShippingAddress ShippingAddress `json:"shipping_address" validate:"required"`
+	PaymentToken    string          `json:"payment_token,omitempty"`
+}
+
+// OrderItem is an immutable line-item snapshot saved at checkout.
+type OrderItem struct {
+	ID               string `json:"id"`
+	OrderID          string `json:"order_id"`
+	VariantID        string `json:"variant_id"`
+	SKUSnapshot      string `json:"sku_snapshot"`
+	TitleSnapshot    string `json:"title_snapshot"`
+	UnitPriceCents   int64  `json:"unit_price_cents"`
+	UnitPriceDisplay string `json:"unit_price_display"`
+	Quantity         int64  `json:"quantity"`
+	LineTotalCents   int64  `json:"line_total_cents"`
+	LineTotalDisplay string `json:"line_total_display"`
+}
+
+// Order represents a customer order snapshot and payment lifecycle state.
+type Order struct {
+	ID              string          `json:"id"`
+	OrderNumber     string          `json:"order_number"`
+	OwnerID         string          `json:"owner_id,omitempty"`
+	Email           string          `json:"email"`
+	Status          string          `json:"status"`
+	Currency        string          `json:"currency"`
+	SubtotalCents   int64           `json:"subtotal_cents"`
+	SubtotalDisplay string          `json:"subtotal_display"`
+	DiscountCents   int64           `json:"discount_cents"`
+	DiscountDisplay string          `json:"discount_display"`
+	TaxCents        int64           `json:"tax_cents"`
+	TaxDisplay      string          `json:"tax_display"`
+	ShippingCents   int64           `json:"shipping_cents"`
+	ShippingDisplay string          `json:"shipping_display"`
+	TotalCents      int64           `json:"total_cents"`
+	TotalDisplay    string          `json:"total_display"`
+	ShippingAddress ShippingAddress `json:"shipping_address"`
+	PaymentProvider string          `json:"payment_provider"`
+	PaymentIntentID string          `json:"payment_intent_id"`
+	HoldIDs         []string        `json:"-"`
+	Items           []OrderItem     `json:"items,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
+}
+
+// CheckoutResult combines the created Order and payment intent client secret.
+type CheckoutResult struct {
+	Order        Order  `json:"order"`
+	ClientSecret string `json:"client_secret,omitempty"`
+}
+
+// StoreOption customizes StoreApp construction (primarily for tests).
+type StoreOption func(*StoreApp)
+
+// WithGateway overrides the payment gateway instead of reading environment vars.
+func WithGateway(gw payments.Gateway) StoreOption {
+	return func(s *StoreApp) { s.gateway = gw }
+}
+
+// WithPricingPolicy overrides tax bps, flat shipping cents, and free shipping threshold.
+func WithPricingPolicy(taxBps, flatShippingCents, freeShippingMinCents int64) StoreOption {
+	return func(s *StoreApp) {
+		s.taxBps = taxBps
+		s.flatShippingCents = flatShippingCents
+		s.freeShippingMinCents = freeShippingMinCents
+	}
+}
+
+// StoreApp is a self-contained Butterfly commerce module owning the DTC
+// storefront schema, pricing, guest-to-user cart merge, atomic holds checkout,
+// idempotent payment webhooks, headless JSON API, admin resources, and CLI seed.
+type StoreApp struct {
+	db         *db.DB
+	tasksMgr   *tasks.Manager
+	mailer     *mail.Mailer
+	storage    storage.Storage
+	flows      *flow.Service
+	sessions   *session.Manager
+	identities *identity.Store
+
+	gateway      payments.Gateway
+	eventStore   *payments.EventStore
+	holdsMgr     *holds.Manager
+	cartSigner   *signing.Signer
+	cookieSecure bool
+
+	taxBps               int64
+	flatShippingCents    int64
+	freeShippingMinCents int64
+	holdTTL              time.Duration
+}
+
+var (
+	_ app.App              = (*StoreApp)(nil)
+	_ app.Initializer      = (*StoreApp)(nil)
+	_ migrate.Registrar    = (*StoreApp)(nil)
+	_ api.RouteRegistrar   = (*StoreApp)(nil)
+	_ tasks.Registrar      = (*StoreApp)(nil)
+	_ admin.Registrar      = (*StoreApp)(nil)
+	_ checks.Registrar     = (*StoreApp)(nil)
+	_ cli.CommandRegistrar = (*StoreApp)(nil)
+)
+
+// NewStoreApp constructs a StoreApp with sensible DTC commerce defaults.
+func NewStoreApp(opts ...StoreOption) *StoreApp {
+	s := &StoreApp{
+		taxBps:               defaultTaxBps,
+		flatShippingCents:    defaultShippingAmt,
+		freeShippingMinCents: defaultFreeShipMin,
+		holdTTL:              defaultHoldTTL,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// Name returns the unique Butterfly app name.
+func (s *StoreApp) Name() string { return "dtc" }
+
+// Gateway returns the wired payment gateway (useful in tests and handlers).
+func (s *StoreApp) Gateway() payments.Gateway { return s.gateway }
+
+// Holds returns the wired *holds.Manager.
+func (s *StoreApp) Holds() *holds.Manager { return s.holdsMgr }
+
+// Init resolves Butterfly core services and initializes commerce primitives.
+func (s *StoreApp) Init(_ context.Context, e *app.Engine) error {
+	database, ok := app.Resolve[*db.DB](e)
+	if !ok {
+		return fmt.Errorf("dtc app requires *db.DB")
+	}
+	s.db = database
+
+	if mgr, ok := app.Resolve[*tasks.Manager](e); ok {
+		s.tasksMgr = mgr
+	}
+	if m, ok := app.Resolve[*mail.Mailer](e); ok {
+		s.mailer = m
+	}
+	if st, ok := app.Resolve[storage.Storage](e); ok {
+		s.storage = st
+	}
+	if fs, ok := app.Resolve[*flow.Service](e); ok {
+		s.flows = fs
+	}
+	if sm, ok := app.Resolve[*session.Manager](e); ok {
+		s.sessions = sm
+	}
+	if ids, ok := app.Resolve[*identity.Store](e); ok {
+		s.identities = ids
+	}
+
+	if s.gateway == nil {
+		gw, err := buildPaymentGatewayFromEnv()
+		if err != nil {
+			return fmt.Errorf("dtc: initializing payment gateway: %w", err)
+		}
+		s.gateway = gw
+	}
+
+	evStore, err := payments.NewEventStore(database)
+	if err != nil {
+		return fmt.Errorf("dtc: initializing payment event store: %w", err)
+	}
+	s.eventStore = evStore
+
+	holdsMgr, err := holds.NewManager(database, holds.WithTaskManager(s.tasksMgr))
+	if err != nil {
+		return fmt.Errorf("dtc: initializing holds manager: %w", err)
+	}
+	s.holdsMgr = holdsMgr
+
+	cfg := e.Config()
+	s.cookieSecure = cfg.Security.CookieSecure && cfg.IsProduction()
+
+	if strings.TrimSpace(cfg.Security.SecretKey) != "" {
+		signer, err := signing.NewSignerFromString(
+			cfg.Security.SecretKey,
+			signing.WithSalt(guestCartSalt),
+			signing.WithFallbackKeyStrings(cfg.Security.SecretKeyFallbacks...),
+		)
+		if err != nil {
+			return fmt.Errorf("dtc: initializing guest cart signer: %w", err)
+		}
+		s.cartSigner = signer
+	} else {
+		ephemeral := make([]byte, 32)
+		if _, err := rand.Read(ephemeral); err != nil {
+			return fmt.Errorf("dtc: generating ephemeral guest cart key: %w", err)
+		}
+		signer, err := signing.NewSigner(ephemeral, signing.WithSalt(guestCartSalt))
+		if err != nil {
+			return fmt.Errorf("dtc: initializing ephemeral guest cart signer: %w", err)
+		}
+		s.cartSigner = signer
+	}
+
+	return nil
+}
+
+// RegisterTasks registers commerce/holds background expiration tasks.
+func (s *StoreApp) RegisterTasks(m *tasks.Manager) error {
+	s.tasksMgr = m
+	if s.holdsMgr != nil {
+		return s.holdsMgr.RegisterTasks(m)
+	}
+	return nil
+}
+
+// RegisterChecks registers the deploy-only commerce.E001 check blocking
+// DevGateway in production deployments.
+func (s *StoreApp) RegisterChecks(r *checks.Registry) error {
+	return r.Register(payments.DevCheck(s.gateway))
+}
+
+// -----------------------------------------------------------------------------
+// Catalog & Media Presigning
+// -----------------------------------------------------------------------------
+
+// ListProducts returns active storefront products (filtered optionally by
+// search query) with live variant availability (`stock_on_hand - held`).
+func (s *StoreApp) ListProducts(ctx context.Context, search string) ([]Product, error) {
+	query := `SELECT id, slug, title, description, image_key, active, created_at, updated_at
+FROM dtc_products WHERE active = ?`
+	args := []any{true}
+	if q := strings.TrimSpace(search); q != "" {
+		like := "%" + escapeSQLiteLike(strings.ToLower(q)) + "%"
+		query += ` AND (LOWER(title) LIKE ? ESCAPE '\' OR LOWER(description) LIKE ? ESCAPE '\' OR LOWER(slug) LIKE ? ESCAPE '\')`
+		args = append(args, like, like, like)
+	}
+	query += ` ORDER BY created_at ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing products: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	products := []Product{}
+	for rows.Next() {
+		p, scanErr := scanProduct(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		products = append(products, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range products {
+		if err := s.hydrateProduct(ctx, &products[i]); err != nil {
+			return nil, err
+		}
+	}
+	return products, nil
+}
+
+// GetProductBySlug returns a single active product and its live variants.
+func (s *StoreApp) GetProductBySlug(ctx context.Context, slug string) (Product, error) {
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		return Product{}, api.NotFound("product not found")
+	}
+
+	row := s.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, image_key, active, created_at, updated_at
+FROM dtc_products WHERE slug = ? AND active = ?`, slug, true)
+
+	p, err := scanProduct(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Product{}, api.NotFound("product not found")
+		}
+		return Product{}, fmt.Errorf("loading product %q: %w", slug, err)
+	}
+	if err := s.hydrateProduct(ctx, &p); err != nil {
+		return Product{}, err
+	}
+	return p, nil
+}
+
+// PresignProductImageUpload generates a short-lived presigned PUT URL via
+// storage.Presigner for uploading product media.
+func (s *StoreApp) PresignProductImageUpload(ctx context.Context, slug, filename, contentType string) (*storage.PresignedURL, string, error) {
+	presigner, ok := s.storage.(storage.Presigner)
+	if !ok {
+		return nil, "", api.BadRequest("storage backend does not support presigned URLs")
+	}
+	key, err := storage.CleanKey("products/" + strings.TrimSpace(slug) + "/" + strings.TrimSpace(filename))
+	if err != nil {
+		return nil, "", api.UnprocessableEntity("invalid media filename", map[string][]string{
+			"filename": {err.Error()},
+		})
+	}
+	var opts []storage.PresignOption
+	if ct := strings.TrimSpace(contentType); ct != "" {
+		opts = append(opts, storage.WithPresignContentType(ct))
+	}
+	opts = append(opts, storage.WithPresignMaxBytes(5<<20))
+	urlInfo, err := presigner.PresignPut(ctx, key, opts...)
+	if err != nil {
+		return nil, "", fmt.Errorf("presigning product upload: %w", err)
+	}
+	return urlInfo, key, nil
+}
+
+func (s *StoreApp) hydrateProduct(ctx context.Context, p *Product) error {
+	if p.ImageKey != "" && s.storage != nil {
+		if presigner, ok := s.storage.(storage.Presigner); ok {
+			if u, err := presigner.PresignGet(ctx, p.ImageKey); err == nil {
+				p.ImageURL = u.URL
+			}
+		}
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, product_id, sku, title, price_cents, currency, stock_on_hand, active, created_at, updated_at
+FROM dtc_variants
+WHERE product_id = ? AND active = ?
+ORDER BY price_cents ASC, created_at ASC`, p.ID, true)
+	if err != nil {
+		return fmt.Errorf("loading variants for product %s: %w", p.ID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	variants := []Variant{}
+	for rows.Next() {
+		v, scanErr := scanVariant(rows)
+		if scanErr != nil {
+			return scanErr
+		}
+		variants = append(variants, v)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	var totalAvail int64
+	for i := range variants {
+		held, err := s.holdsMgr.ActiveQuantity(ctx, "sku", variants[i].ID)
+		if err != nil {
+			return err
+		}
+		avail := max(variants[i].StockOnHand-held, 0)
+		variants[i].AvailableStock = avail
+		variants[i].PriceDisplay = formatMoneyMinor(variants[i].PriceCents, variants[i].Currency)
+		totalAvail += avail
+
+		if i == 0 || variants[i].PriceCents < p.MinPriceCents {
+			p.MinPriceCents = variants[i].PriceCents
+		}
+		if i == 0 || variants[i].PriceCents > p.MaxPriceCents {
+			p.MaxPriceCents = variants[i].PriceCents
+		}
+	}
+
+	p.Variants = variants
+	p.TotalAvailable = totalAvail
+	if len(variants) > 0 {
+		cur := variants[0].Currency
+		if p.MinPriceCents == p.MaxPriceCents {
+			p.PriceDisplay = formatMoneyMinor(p.MinPriceCents, cur)
+		} else {
+			p.PriceDisplay = formatMoneyMinor(p.MinPriceCents, cur) + " – " + formatMoneyMinor(p.MaxPriceCents, cur)
+		}
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+// Signed Guest Cart Tokens & Cart Operations
+// -----------------------------------------------------------------------------
+
+// MintGuestCartToken creates a cryptographically signed guest cart token and
+// returns both the signed token (for cookie/header) and its SHA-256 hash (for DB).
+func (s *StoreApp) MintGuestCartToken() (signedToken string, tokenHash string, err error) {
+	raw := make([]byte, 24)
+	if _, err = rand.Read(raw); err != nil {
+		return "", "", fmt.Errorf("generating guest cart token: %w", err)
+	}
+	plain := hex.EncodeToString(raw)
+	return s.cartSigner.Sign(plain), hashGuestToken(plain), nil
+}
+
+// VerifyGuestCartToken validates a signed guest cart token and returns its
+// SHA-256 hash for database lookup.
+func (s *StoreApp) VerifyGuestCartToken(signedToken string) (string, bool) {
+	signedToken = strings.TrimSpace(signedToken)
+	if signedToken == "" {
+		return "", false
+	}
+	plain, err := s.cartSigner.Unsign(signedToken)
+	if err != nil || plain == "" {
+		return "", false
+	}
+	return hashGuestToken(plain), true
+}
+
+func hashGuestToken(plain string) string {
+	sum := sha256.Sum256([]byte(plain))
+	return hex.EncodeToString(sum[:])
+}
+
+type cartActor struct {
+	ownerID        string
+	guestTokenHash string
+	signedGuestTok string
+}
+
+// GetCartView loads (or lazily creates) the shopper's cart and computes
+// server-authoritative totals via commerce/money.
+func (s *StoreApp) GetCartView(ctx context.Context, actor cartActor) (CartView, error) {
+	if actor.ownerID != "" && actor.guestTokenHash != "" {
+		if err := s.MergeGuestCart(ctx, actor.ownerID, actor.guestTokenHash); err != nil {
+			return CartView{}, err
+		}
+	}
+
+	cartID, promoCode, err := s.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	view, err := s.buildCartView(ctx, cartID, promoCode)
+	if err != nil {
+		return CartView{}, err
+	}
+	if actor.ownerID == "" {
+		view.GuestToken = actor.signedGuestTok
+	}
+	return view, nil
+}
+
+// AddCartItem adds quantity of variantID to the shopper's cart after checking
+// live availability.
+func (s *StoreApp) AddCartItem(ctx context.Context, actor cartActor, variantID string, quantity int64) (CartView, error) {
+	variantID = strings.TrimSpace(variantID)
+	if variantID == "" {
+		return CartView{}, api.UnprocessableEntity("invalid cart item", map[string][]string{
+			"variant_id": {"variant_id is required"},
+		})
+	}
+	if quantity <= 0 || quantity > maxCartItemQty {
+		return CartView{}, api.UnprocessableEntity("invalid quantity", map[string][]string{
+			"quantity": {fmt.Sprintf("quantity must be between 1 and %d", maxCartItemQty)},
+		})
+	}
+
+	if actor.ownerID != "" && actor.guestTokenHash != "" {
+		if err := s.MergeGuestCart(ctx, actor.ownerID, actor.guestTokenHash); err != nil {
+			return CartView{}, err
+		}
+	}
+
+	cartID, promoCode, err := s.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	variant, err := s.getActiveVariant(ctx, variantID)
+	if err != nil {
+		return CartView{}, err
+	}
+	held, err := s.holdsMgr.ActiveQuantity(ctx, "sku", variant.ID)
+	if err != nil {
+		return CartView{}, err
+	}
+	avail := max(variant.StockOnHand-held, 0)
+
+	err = s.db.Atomic(ctx, func(txCtx context.Context) error {
+		nowStr := time.Now().UTC().Format(dtcTimeFormat)
+
+		var existingID string
+		var existingQty int64
+		qErr := s.db.QueryRowContext(txCtx, `
+SELECT id, quantity FROM dtc_cart_items WHERE cart_id = ? AND variant_id = ?`,
+			cartID, variant.ID,
+		).Scan(&existingID, &existingQty)
+
+		newQty := quantity
+		if qErr == nil {
+			newQty = existingQty + quantity
+		} else if !errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("checking cart item: %w", qErr)
+		}
+
+		if newQty > maxCartItemQty {
+			return api.UnprocessableEntity("quantity exceeds maximum per line item", map[string][]string{
+				"quantity": {fmt.Sprintf("maximum quantity per item is %d", maxCartItemQty)},
+			})
+		}
+		if newQty > avail {
+			return api.Conflict(fmt.Sprintf("only %d unit(s) of %s currently available", avail, variant.SKU))
+		}
+
+		if existingID != "" {
+			_, execErr := s.db.ExecContext(txCtx, `
+UPDATE dtc_cart_items SET quantity = ?, updated_at = ? WHERE id = ?`,
+				newQty, nowStr, existingID,
+			)
+			return execErr
+		}
+
+		_, execErr := s.db.ExecContext(txCtx, `
+INSERT INTO dtc_cart_items (id, cart_id, variant_id, quantity, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)`,
+			uuid.NewString(), cartID, variant.ID, newQty, nowStr, nowStr,
+		)
+		return execErr
+	})
+	if err != nil {
+		return CartView{}, err
+	}
+
+	view, err := s.buildCartView(ctx, cartID, promoCode)
+	if err != nil {
+		return CartView{}, err
+	}
+	if actor.ownerID == "" {
+		view.GuestToken = actor.signedGuestTok
+	}
+	return view, nil
+}
+
+// UpdateCartItem updates the quantity of a line item (deleting it when quantity == 0).
+func (s *StoreApp) UpdateCartItem(ctx context.Context, actor cartActor, itemID string, quantity int64) (CartView, error) {
+	if quantity < 0 || quantity > maxCartItemQty {
+		return CartView{}, api.UnprocessableEntity("invalid quantity", map[string][]string{
+			"quantity": {fmt.Sprintf("quantity must be between 0 and %d", maxCartItemQty)},
+		})
+	}
+	cartID, promoCode, err := s.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	var variantID string
+	err = s.db.QueryRowContext(ctx, `
+SELECT variant_id FROM dtc_cart_items WHERE id = ? AND cart_id = ?`,
+		itemID, cartID,
+	).Scan(&variantID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return CartView{}, api.NotFound("cart item not found")
+		}
+		return CartView{}, err
+	}
+
+	if quantity == 0 {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM dtc_cart_items WHERE id = ? AND cart_id = ?`, itemID, cartID); err != nil {
+			return CartView{}, err
+		}
+	} else {
+		variant, err := s.getActiveVariant(ctx, variantID)
+		if err != nil {
+			return CartView{}, err
+		}
+		held, err := s.holdsMgr.ActiveQuantity(ctx, "sku", variant.ID)
+		if err != nil {
+			return CartView{}, err
+		}
+		avail := max(variant.StockOnHand-held, 0)
+		if quantity > avail {
+			return CartView{}, api.Conflict(fmt.Sprintf("only %d unit(s) of %s currently available", avail, variant.SKU))
+		}
+		if _, err := s.db.ExecContext(ctx, `
+UPDATE dtc_cart_items SET quantity = ?, updated_at = ? WHERE id = ? AND cart_id = ?`,
+			quantity, time.Now().UTC().Format(dtcTimeFormat), itemID, cartID,
+		); err != nil {
+			return CartView{}, err
+		}
+	}
+
+	view, err := s.buildCartView(ctx, cartID, promoCode)
+	if err != nil {
+		return CartView{}, err
+	}
+	if actor.ownerID == "" {
+		view.GuestToken = actor.signedGuestTok
+	}
+	return view, nil
+}
+
+// RemoveCartItem deletes a single item from the shopper's cart.
+func (s *StoreApp) RemoveCartItem(ctx context.Context, actor cartActor, itemID string) (CartView, error) {
+	cartID, promoCode, err := s.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CartView{}, err
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM dtc_cart_items WHERE id = ? AND cart_id = ?`, itemID, cartID)
+	if err != nil {
+		return CartView{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return CartView{}, err
+	}
+	if affected == 0 {
+		return CartView{}, api.NotFound("cart item not found")
+	}
+	view, err := s.buildCartView(ctx, cartID, promoCode)
+	if err != nil {
+		return CartView{}, err
+	}
+	if actor.ownerID == "" {
+		view.GuestToken = actor.signedGuestTok
+	}
+	return view, nil
+}
+
+// ApplyPromoCode validates and attaches (or clears when code == "") a promo code
+// to the shopper's cart.
+func (s *StoreApp) ApplyPromoCode(ctx context.Context, actor cartActor, rawCode string) (CartView, error) {
+	cartID, _, err := s.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	code := strings.ToUpper(strings.TrimSpace(rawCode))
+	if code != "" {
+		promo, pErr := s.getPromoCode(ctx, code)
+		if pErr != nil {
+			return CartView{}, api.UnprocessableEntity("invalid promo code", map[string][]string{
+				"code": {"promo code is invalid or expired"},
+			})
+		}
+		if !promo.Active || (promo.ExpiresAt != nil && !promo.ExpiresAt.After(time.Now().UTC())) {
+			return CartView{}, api.UnprocessableEntity("invalid promo code", map[string][]string{
+				"code": {"promo code is inactive or expired"},
+			})
+		}
+
+		items, err := s.loadCartItems(ctx, cartID)
+		if err != nil {
+			return CartView{}, err
+		}
+		subtotalCents := int64(0)
+		for _, item := range items {
+			subtotalCents += item.LineTotalCents
+		}
+		if subtotalCents < promo.MinSubtotalCents {
+			return CartView{}, api.UnprocessableEntity("minimum subtotal not met", map[string][]string{
+				"code": {fmt.Sprintf("requires a minimum subtotal of %s", formatMoneyMinor(promo.MinSubtotalCents, defaultCurrency))},
+			})
+		}
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+UPDATE dtc_carts SET promo_code = ?, updated_at = ? WHERE id = ?`,
+		code, time.Now().UTC().Format(dtcTimeFormat), cartID,
+	); err != nil {
+		return CartView{}, err
+	}
+
+	view, err := s.buildCartView(ctx, cartID, code)
+	if err != nil {
+		return CartView{}, err
+	}
+	if actor.ownerID == "" {
+		view.GuestToken = actor.signedGuestTok
+	}
+	return view, nil
+}
+
+// MergeGuestCart atomically merges any items and promo code from a guest cart
+// (identified by guestTokenHash) into ownerID's authenticated cart on login or
+// registration, removing the temporary guest cart.
+func (s *StoreApp) MergeGuestCart(ctx context.Context, ownerID, guestTokenHash string) error {
+	ownerID = strings.TrimSpace(ownerID)
+	guestTokenHash = strings.TrimSpace(guestTokenHash)
+	if ownerID == "" || guestTokenHash == "" {
+		return nil
+	}
+
+	return s.db.Atomic(ctx, func(txCtx context.Context) error {
+		var guestCartID, guestPromo string
+		err := s.db.QueryRowContext(txCtx, `
+SELECT id, promo_code FROM dtc_carts WHERE guest_token_hash = ?`,
+			guestTokenHash,
+		).Scan(&guestCartID, &guestPromo)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return fmt.Errorf("finding guest cart: %w", err)
+		}
+
+		userCartID, userPromo, err := s.findOrCreateCart(txCtx, ownerID, "")
+		if err != nil {
+			return err
+		}
+		if userCartID == guestCartID {
+			return nil
+		}
+
+		rows, err := s.db.QueryContext(txCtx, `
+SELECT variant_id, quantity FROM dtc_cart_items WHERE cart_id = ?`, guestCartID)
+		if err != nil {
+			return fmt.Errorf("reading guest cart items: %w", err)
+		}
+		type guestItem struct {
+			variantID string
+			quantity  int64
+		}
+		var items []guestItem
+		for rows.Next() {
+			var gi guestItem
+			if scanErr := rows.Scan(&gi.variantID, &gi.quantity); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			items = append(items, gi)
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return closeErr
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		nowStr := time.Now().UTC().Format(dtcTimeFormat)
+		for _, gi := range items {
+			var existingID string
+			var existingQty int64
+			qErr := s.db.QueryRowContext(txCtx, `
+SELECT id, quantity FROM dtc_cart_items WHERE cart_id = ? AND variant_id = ?`,
+				userCartID, gi.variantID,
+			).Scan(&existingID, &existingQty)
+			if qErr == nil {
+				mergedQty := min(existingQty+gi.quantity, maxCartItemQty)
+				if _, execErr := s.db.ExecContext(txCtx, `
+UPDATE dtc_cart_items SET quantity = ?, updated_at = ? WHERE id = ?`,
+					mergedQty, nowStr, existingID,
+				); execErr != nil {
+					return execErr
+				}
+			} else if errors.Is(qErr, sql.ErrNoRows) {
+				if _, execErr := s.db.ExecContext(txCtx, `
+INSERT INTO dtc_cart_items (id, cart_id, variant_id, quantity, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)`,
+					uuid.NewString(), userCartID, gi.variantID, gi.quantity, nowStr, nowStr,
+				); execErr != nil {
+					return execErr
+				}
+			} else {
+				return qErr
+			}
+		}
+
+		if userPromo == "" && guestPromo != "" {
+			if _, err := s.db.ExecContext(txCtx, `
+UPDATE dtc_carts SET promo_code = ?, updated_at = ? WHERE id = ?`,
+				guestPromo, nowStr, userCartID,
+			); err != nil {
+				return err
+			}
+		}
+
+		if _, err := s.db.ExecContext(txCtx, `DELETE FROM dtc_carts WHERE id = ?`, guestCartID); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+// PriceCart computes exact server-authoritative cart pricing using commerce/money.
+func (s *StoreApp) PriceCart(ctx context.Context, items []CartItemView, promoCode string) (CartPricing, error) {
+	cur, err := money.ParseCurrency(defaultCurrency)
+	if err != nil {
+		return CartPricing{}, err
+	}
+	subtotal, err := money.Zero(cur)
+	if err != nil {
+		return CartPricing{}, err
+	}
+
+	for _, item := range items {
+		unit, err := money.New(item.UnitPriceCents, cur)
+		if err != nil {
+			return CartPricing{}, err
+		}
+		line, err := unit.Mul(item.Quantity)
+		if err != nil {
+			return CartPricing{}, err
+		}
+		subtotal, err = subtotal.Add(line)
+		if err != nil {
+			return CartPricing{}, err
+		}
+	}
+
+	discount, err := money.Zero(cur)
+	if err != nil {
+		return CartPricing{}, err
+	}
+	if code := strings.ToUpper(strings.TrimSpace(promoCode)); code != "" && subtotal.IsPositive() {
+		if promo, pErr := s.getPromoCode(ctx, code); pErr == nil && promo.Active {
+			notExpired := promo.ExpiresAt == nil || promo.ExpiresAt.After(time.Now().UTC())
+			if notExpired && subtotal.Amount >= promo.MinSubtotalCents {
+				switch promo.Kind {
+				case "percent_bps":
+					discount, err = subtotal.ApplyBasisPoints(promo.Value)
+					if err != nil {
+						return CartPricing{}, err
+					}
+				case "fixed_cents":
+					discount, err = money.New(promo.Value, cur)
+					if err != nil {
+						return CartPricing{}, err
+					}
+				}
+				// Never allow discount to exceed subtotal.
+				if cmpRes, cmpErr := discount.Compare(subtotal); cmpErr == nil && cmpRes > 0 {
+					discount = subtotal
+				}
+			}
+		}
+	}
+
+	discountedSubtotal, err := subtotal.Sub(discount)
+	if err != nil {
+		return CartPricing{}, err
+	}
+
+	shipping, err := money.Zero(cur)
+	if err != nil {
+		return CartPricing{}, err
+	}
+	if discountedSubtotal.IsPositive() && discountedSubtotal.Amount < s.freeShippingMinCents {
+		shipping, err = money.New(s.flatShippingCents, cur)
+		if err != nil {
+			return CartPricing{}, err
+		}
+	}
+
+	tax, err := discountedSubtotal.ApplyBasisPoints(s.taxBps)
+	if err != nil {
+		return CartPricing{}, err
+	}
+
+	total, err := discountedSubtotal.Add(shipping)
+	if err != nil {
+		return CartPricing{}, err
+	}
+	total, err = total.Add(tax)
+	if err != nil {
+		return CartPricing{}, err
+	}
+
+	return CartPricing{
+		Currency:        cur.Code,
+		SubtotalCents:   subtotal.Amount,
+		SubtotalDisplay: subtotal.Format(),
+		DiscountCents:   discount.Amount,
+		DiscountDisplay: discount.Format(),
+		ShippingCents:   shipping.Amount,
+		ShippingDisplay: shipping.Format(),
+		TaxCents:        tax.Amount,
+		TaxDisplay:      tax.Format(),
+		TotalCents:      total.Amount,
+		TotalDisplay:    total.Format(),
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Transactional Checkout, Finalization & Webhooks
+// -----------------------------------------------------------------------------
+
+// Checkout validates shipping details, atomically acquires commerce/holds for
+// every line item, creates an immutable order snapshot, creates a payment
+// intent, and finalizes or cancels based on immediate gateway status.
+func (s *StoreApp) Checkout(ctx context.Context, actor cartActor, in CheckoutInput) (CheckoutResult, error) {
+	if err := validateCheckoutInput(in); err != nil {
+		return CheckoutResult{}, err
+	}
+
+	if actor.ownerID != "" && actor.guestTokenHash != "" {
+		if err := s.MergeGuestCart(ctx, actor.ownerID, actor.guestTokenHash); err != nil {
+			return CheckoutResult{}, err
+		}
+	}
+
+	cartID, promoCode, err := s.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CheckoutResult{}, err
+	}
+
+	var (
+		order     Order
+		holdIDs   []string
+		orderAddr []byte
+	)
+	orderAddr, err = json.Marshal(in.ShippingAddress)
+	if err != nil {
+		return CheckoutResult{}, fmt.Errorf("marshaling shipping address: %w", err)
+	}
+
+	// Step 1-3: Re-price from live catalog + acquire atomic holds + create immutable pending order.
+	err = s.db.Atomic(ctx, func(txCtx context.Context) error {
+		items, loadErr := s.loadCartItems(txCtx, cartID)
+		if loadErr != nil {
+			return loadErr
+		}
+		if len(items) == 0 {
+			return api.UnprocessableEntity("cart is empty", map[string][]string{
+				"cart": {"add at least one item before checking out"},
+			})
+		}
+
+		// Sort by VariantID so multi-SKU holds acquire locks in a deterministic order.
+		slices.SortFunc(items, func(a, b CartItemView) int {
+			return strings.Compare(a.VariantID, b.VariantID)
+		})
+
+		pricing, priceErr := s.PriceCart(txCtx, items, promoCode)
+		if priceErr != nil {
+			return priceErr
+		}
+
+		orderID := "ord_" + uuid.NewString()
+		orderNum := "ORD-" + strings.ToUpper(orderID[4:12])
+		now := time.Now().UTC()
+		nowStr := now.Format(dtcTimeFormat)
+
+		holdIDs = make([]string, 0, len(items))
+		orderItems := make([]OrderItem, 0, len(items))
+
+		for _, item := range items {
+			variant, vErr := s.getActiveVariant(txCtx, item.VariantID)
+			if vErr != nil {
+				return vErr
+			}
+
+			h, holdErr := s.holdsMgr.Acquire(txCtx, holds.AcquireInput{
+				ResourceType:  "sku",
+				ResourceKey:   variant.ID,
+				OwnerKey:      orderID,
+				Quantity:      item.Quantity,
+				TotalCapacity: variant.StockOnHand,
+				TTL:           s.holdTTL,
+			})
+			if holdErr != nil {
+				if errors.Is(holdErr, holds.ErrInsufficientCapacity) {
+					return api.Conflict(fmt.Sprintf("insufficient stock for %s (%s)", item.ProductTitle, variant.SKU))
+				}
+				return holdErr
+			}
+			holdIDs = append(holdIDs, h.ID)
+
+			titleSnap := item.ProductTitle
+			if item.VariantTitle != "" {
+				titleSnap += " — " + item.VariantTitle
+			}
+			orderItems = append(orderItems, OrderItem{
+				ID:               uuid.NewString(),
+				OrderID:          orderID,
+				VariantID:        variant.ID,
+				SKUSnapshot:      variant.SKU,
+				TitleSnapshot:    titleSnap,
+				UnitPriceCents:   variant.PriceCents,
+				UnitPriceDisplay: formatMoneyMinor(variant.PriceCents, pricing.Currency),
+				Quantity:         item.Quantity,
+				LineTotalCents:   item.LineTotalCents,
+				LineTotalDisplay: formatMoneyMinor(item.LineTotalCents, pricing.Currency),
+			})
+		}
+
+		holdIDsJSON, err := json.Marshal(holdIDs)
+		if err != nil {
+			return err
+		}
+
+		var ownerArg any
+		if actor.ownerID != "" {
+			ownerArg = actor.ownerID
+		}
+
+		if _, err := s.db.ExecContext(txCtx, `
+INSERT INTO dtc_orders (
+	id, order_number, owner_id, email, status, currency,
+	subtotal_cents, discount_cents, tax_cents, shipping_cents, total_cents,
+	shipping_address_json, payment_provider, payment_intent_id, hold_ids_json,
+	created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			orderID, orderNum, ownerArg, strings.TrimSpace(in.Email), "pending", pricing.Currency,
+			pricing.SubtotalCents, pricing.DiscountCents, pricing.TaxCents, pricing.ShippingCents, pricing.TotalCents,
+			string(orderAddr), s.gateway.Name(), "", string(holdIDsJSON),
+			nowStr, nowStr,
+		); err != nil {
+			return fmt.Errorf("inserting order: %w", err)
+		}
+
+		for _, oi := range orderItems {
+			if _, err := s.db.ExecContext(txCtx, `
+INSERT INTO dtc_order_items (
+	id, order_id, variant_id, sku_snapshot, title_snapshot,
+	unit_price_cents, quantity, line_total_cents
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				oi.ID, oi.OrderID, oi.VariantID, oi.SKUSnapshot, oi.TitleSnapshot,
+				oi.UnitPriceCents, oi.Quantity, oi.LineTotalCents,
+			); err != nil {
+				return fmt.Errorf("inserting order item: %w", err)
+			}
+		}
+
+		order = Order{
+			ID:              orderID,
+			OrderNumber:     orderNum,
+			OwnerID:         actor.ownerID,
+			Email:           strings.TrimSpace(in.Email),
+			Status:          "pending",
+			Currency:        pricing.Currency,
+			SubtotalCents:   pricing.SubtotalCents,
+			SubtotalDisplay: pricing.SubtotalDisplay,
+			DiscountCents:   pricing.DiscountCents,
+			DiscountDisplay: pricing.DiscountDisplay,
+			TaxCents:        pricing.TaxCents,
+			TaxDisplay:      pricing.TaxDisplay,
+			ShippingCents:   pricing.ShippingCents,
+			ShippingDisplay: pricing.ShippingDisplay,
+			TotalCents:      pricing.TotalCents,
+			TotalDisplay:    pricing.TotalDisplay,
+			ShippingAddress: in.ShippingAddress,
+			PaymentProvider: s.gateway.Name(),
+			HoldIDs:         holdIDs,
+			Items:           orderItems,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		return nil
+	})
+	if err != nil {
+		return CheckoutResult{}, err
+	}
+
+	// Step 4: Create payment intent outside DB transaction to avoid holding locks across network I/O.
+	totalMoney, err := money.NewFromCode(order.TotalCents, order.Currency)
+	if err != nil {
+		_ = s.CancelOrderPayment(ctx, order.ID)
+		return CheckoutResult{}, err
+	}
+
+	paymentToken := strings.TrimSpace(in.PaymentToken)
+	if paymentToken == "" && s.gateway.Name() == payments.DevProviderName {
+		paymentToken = payments.DevTokenOK
+	}
+
+	intent, err := s.gateway.CreateIntent(ctx, payments.CreateIntentInput{
+		IdempotencyKey: "order:" + order.ID,
+		OrderID:        order.ID,
+		Amount:         totalMoney,
+		PaymentMethod:  paymentToken,
+		Description:    "Order " + order.OrderNumber,
+		Metadata: map[string]string{
+			"order_id":     order.ID,
+			"order_number": order.OrderNumber,
+			"cart_id":      cartID,
+		},
+	})
+	if err != nil {
+		_ = s.CancelOrderPayment(ctx, order.ID)
+		if errors.Is(err, payments.ErrPaymentDeclined) {
+			return CheckoutResult{}, api.UnprocessableEntity("payment was declined", map[string][]string{
+				"payment_token": {"your card was declined; please try another payment method"},
+			})
+		}
+		if errors.Is(err, payments.ErrInvalidInput) {
+			return CheckoutResult{}, api.UnprocessableEntity("invalid payment method", map[string][]string{
+				"payment_token": {err.Error()},
+			})
+		}
+		return CheckoutResult{}, fmt.Errorf("creating payment intent: %w", err)
+	}
+
+	order.PaymentProvider = intent.Provider
+	order.PaymentIntentID = intent.ID
+	_, _ = s.db.ExecContext(ctx, `
+UPDATE dtc_orders SET payment_provider = ?, payment_intent_id = ?, updated_at = ? WHERE id = ?`,
+		intent.Provider, intent.ID, time.Now().UTC().Format(dtcTimeFormat), order.ID,
+	)
+
+	// Step 5-6: Handle immediate synchronous confirmation or decline.
+	switch intent.Status {
+	case payments.StatusSucceeded:
+		finalized, finErr := s.FinalizeOrderPayment(
+			ctx,
+			order.ID,
+			cartID,
+			intent.Provider,
+			"direct:"+intent.ID,
+			payments.EventPaymentSucceeded,
+		)
+		if finErr != nil {
+			return CheckoutResult{}, finErr
+		}
+		return CheckoutResult{
+			Order:        finalized,
+			ClientSecret: intent.ClientSecret,
+		}, nil
+
+	case payments.StatusFailed:
+		_ = s.CancelOrderPayment(ctx, order.ID)
+		return CheckoutResult{}, api.UnprocessableEntity("payment was declined", map[string][]string{
+			"payment_token": {"your card was declined; please try another payment method"},
+		})
+
+	default:
+		return CheckoutResult{
+			Order:        order,
+			ClientSecret: intent.ClientSecret,
+		}, nil
+	}
+}
+
+// FinalizeOrderPayment idempotently confirms payment for orderID inside
+// db.Atomic via payments.EventStore.RecordOnce: commits holds, decrements
+// stock_on_hand, clears the cart, marks status='paid', and enqueues a receipt
+// email via mail/ + tasks/.
+func (s *StoreApp) FinalizeOrderPayment(
+	ctx context.Context,
+	orderID string,
+	cartID string,
+	provider string,
+	eventID string,
+	eventType string,
+) (Order, error) {
+	var finalized Order
+
+	err := s.db.Atomic(ctx, func(txCtx context.Context) error {
+		firstTime, recErr := s.eventStore.RecordOnce(txCtx, provider, eventID, eventType)
+		if recErr != nil {
+			return recErr
+		}
+		if !firstTime {
+			existing, loadErr := s.getOrderByID(txCtx, orderID)
+			if loadErr != nil {
+				return loadErr
+			}
+			finalized = existing
+			return nil
+		}
+
+		ord, loadErr := s.getOrderByID(txCtx, orderID)
+		if loadErr != nil {
+			return loadErr
+		}
+		if ord.Status == "paid" || ord.Status == "fulfilled" || ord.Status == "refunded" {
+			finalized = ord
+			return nil
+		}
+		if ord.Status != "pending" {
+			return api.Conflict(fmt.Sprintf("cannot finalize order in status %s", ord.Status))
+		}
+
+		for _, holdID := range ord.HoldIDs {
+			if err := s.holdsMgr.Commit(txCtx, holdID); err != nil {
+				return fmt.Errorf("committing hold %s for order %s: %w", holdID, ord.ID, err)
+			}
+		}
+
+		nowStr := time.Now().UTC().Format(dtcTimeFormat)
+		for _, item := range ord.Items {
+			res, execErr := s.db.ExecContext(txCtx, `
+UPDATE dtc_variants
+SET stock_on_hand = stock_on_hand - ?, updated_at = ?
+WHERE id = ? AND stock_on_hand >= ?`,
+				item.Quantity, nowStr, item.VariantID, item.Quantity,
+			)
+			if execErr != nil {
+				return fmt.Errorf("decrementing stock for %s: %w", item.VariantID, execErr)
+			}
+			affected, rowsErr := res.RowsAffected()
+			if rowsErr != nil {
+				return rowsErr
+			}
+			if affected == 0 {
+				return api.Conflict(fmt.Sprintf("insufficient stock on hand for %s", item.SKUSnapshot))
+			}
+		}
+
+		if _, execErr := s.db.ExecContext(txCtx, `
+UPDATE dtc_orders SET status = 'paid', updated_at = ? WHERE id = ?`,
+			nowStr, ord.ID,
+		); execErr != nil {
+			return fmt.Errorf("marking order paid: %w", execErr)
+		}
+
+		if cartID != "" {
+			_, _ = s.db.ExecContext(txCtx, `DELETE FROM dtc_cart_items WHERE cart_id = ?`, cartID)
+			_, _ = s.db.ExecContext(txCtx, `UPDATE dtc_carts SET promo_code = '', updated_at = ? WHERE id = ?`, nowStr, cartID)
+		} else if ord.OwnerID != "" {
+			var ownerCartID string
+			if qErr := s.db.QueryRowContext(txCtx, `SELECT id FROM dtc_carts WHERE owner_id = ?`, ord.OwnerID).Scan(&ownerCartID); qErr == nil {
+				_, _ = s.db.ExecContext(txCtx, `DELETE FROM dtc_cart_items WHERE cart_id = ?`, ownerCartID)
+				_, _ = s.db.ExecContext(txCtx, `UPDATE dtc_carts SET promo_code = '', updated_at = ? WHERE id = ?`, nowStr, ownerCartID)
+			}
+		}
+
+		ord.Status = "paid"
+		ord.UpdatedAt, _ = time.Parse(dtcTimeFormat, nowStr)
+		finalized = ord
+
+		if s.mailer != nil && ord.Email != "" {
+			var body strings.Builder
+			fmt.Fprintf(&body, "Thank you for your order %s!\n\n", ord.OrderNumber)
+			for _, item := range ord.Items {
+				fmt.Fprintf(&body, "- %s x%d: %s\n", item.TitleSnapshot, item.Quantity, item.LineTotalDisplay)
+			}
+			fmt.Fprintf(&body, "\nSubtotal: %s\nDiscount: -%s\nShipping: %s\nTax: %s\nTotal: %s\n",
+				ord.SubtotalDisplay, ord.DiscountDisplay, ord.ShippingDisplay, ord.TaxDisplay, ord.TotalDisplay,
+			)
+			_, mailErr := s.mailer.SendAsync(txCtx, mail.Message{
+				To:       []string{ord.Email},
+				Subject:  fmt.Sprintf("Order confirmation %s", ord.OrderNumber),
+				TextBody: body.String(),
+			})
+			if mailErr != nil {
+				return fmt.Errorf("enqueuing order receipt email: %w", mailErr)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return Order{}, err
+	}
+	return finalized, nil
+}
+
+// CancelOrderPayment releases all inventory holds and marks a pending order canceled.
+func (s *StoreApp) CancelOrderPayment(ctx context.Context, orderID string) error {
+	return s.db.Atomic(ctx, func(txCtx context.Context) error {
+		ord, err := s.getOrderByID(txCtx, orderID)
+		if err != nil {
+			return err
+		}
+		for _, holdID := range ord.HoldIDs {
+			if relErr := s.holdsMgr.Release(txCtx, holdID); relErr != nil && !errors.Is(relErr, holds.ErrHoldNotFound) && !errors.Is(relErr, holds.ErrHoldNotActive) {
+				return relErr
+			}
+		}
+		if ord.Status == "pending" {
+			_, err = s.db.ExecContext(txCtx, `
+UPDATE dtc_orders SET status = 'canceled', updated_at = ? WHERE id = ?`,
+				time.Now().UTC().Format(dtcTimeFormat), ord.ID,
+			)
+			return err
+		}
+		return nil
+	})
+}
+
+// ProcessWebhook verifies a signed provider webhook and applies the matching
+// idempotent order transition.
+func (s *StoreApp) ProcessWebhook(ctx context.Context, provider string, r *http.Request) (payments.WebhookEvent, error) {
+	if strings.ToLower(strings.TrimSpace(provider)) != s.gateway.Name() {
+		return payments.WebhookEvent{}, api.BadRequest("unknown or unconfigured payment provider")
+	}
+	event, err := s.gateway.ParseWebhook(r)
+	if err != nil {
+		if errors.Is(err, payments.ErrInvalidWebhookSignature) || errors.Is(err, payments.ErrWebhookExpired) {
+			return payments.WebhookEvent{}, api.Unauthorized("invalid webhook signature")
+		}
+		return payments.WebhookEvent{}, api.BadRequest(err.Error())
+	}
+
+	orderID := strings.TrimSpace(event.OrderID)
+	if orderID == "" && event.IntentID != "" {
+		_ = s.db.QueryRowContext(ctx, `SELECT id FROM dtc_orders WHERE payment_intent_id = ?`, event.IntentID).Scan(&orderID)
+	}
+	if orderID == "" {
+		return event, nil
+	}
+
+	cartID := ""
+	if event.Metadata != nil {
+		cartID = event.Metadata["cart_id"]
+	}
+
+	switch event.Type {
+	case payments.EventPaymentSucceeded:
+		if _, err := s.FinalizeOrderPayment(ctx, orderID, cartID, event.Provider, event.ID, event.Type); err != nil {
+			return payments.WebhookEvent{}, err
+		}
+	case payments.EventPaymentFailed, payments.EventPaymentCanceled:
+		first, recErr := s.eventStore.RecordOnce(ctx, event.Provider, event.ID, event.Type)
+		if recErr != nil {
+			return payments.WebhookEvent{}, recErr
+		}
+		if first {
+			if err := s.CancelOrderPayment(ctx, orderID); err != nil {
+				return payments.WebhookEvent{}, err
+			}
+		}
+	}
+
+	return event, nil
+}
+
+// -----------------------------------------------------------------------------
+// Orders Query & Strict BOLA Enforcement
+// -----------------------------------------------------------------------------
+
+// ListOrdersForActor lists orders owned by actor.
+func (s *StoreApp) ListOrdersForActor(ctx context.Context, actor *identity.Identity) ([]Order, error) {
+	if actor == nil {
+		return nil, api.Unauthorized("authentication required")
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id FROM dtc_orders WHERE owner_id = ? ORDER BY created_at DESC`, actor.ID)
+	if err != nil {
+		return nil, fmt.Errorf("listing orders: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	orders := make([]Order, 0, len(ids))
+	for _, id := range ids {
+		ord, err := s.getOrderByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		orders = append(orders, ord)
+	}
+	return orders, nil
+}
+
+// GetOrderForActor enforces strict owner-or-staff BOLA authorization on an order.
+func (s *StoreApp) GetOrderForActor(ctx context.Context, actor *identity.Identity, orderID string) (Order, error) {
+	if actor == nil {
+		return Order{}, api.Unauthorized("authentication required")
+	}
+	ord, err := s.getOrderByID(ctx, orderID)
+	if err != nil {
+		if errors.Is(err, admin.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+			return Order{}, api.NotFound("order not found")
+		}
+		return Order{}, err
+	}
+	if !canAccessOrder(actor, ord) {
+		return Order{}, api.Forbidden("you do not have permission to view this order")
+	}
+	return ord, nil
+}
+
+func canAccessOrder(actor *identity.Identity, ord Order) bool {
+	if actor == nil {
+		return false
+	}
+	if actor.IsSuperuser || actor.IsStaff {
+		return true
+	}
+	return ord.OwnerID != "" && ord.OwnerID == actor.ID
+}
+
+// -----------------------------------------------------------------------------
+// Internal SQL Helpers
+// -----------------------------------------------------------------------------
+
+func (s *StoreApp) findOrCreateCart(ctx context.Context, ownerID, guestTokenHash string) (string, string, error) {
+	var (
+		cartID    string
+		promoCode string
+		err       error
+	)
+
+	if ownerID != "" {
+		err = s.db.QueryRowContext(ctx, `
+SELECT id, promo_code FROM dtc_carts WHERE owner_id = ?`, ownerID).Scan(&cartID, &promoCode)
+	} else if guestTokenHash != "" {
+		err = s.db.QueryRowContext(ctx, `
+SELECT id, promo_code FROM dtc_carts WHERE guest_token_hash = ?`, guestTokenHash).Scan(&cartID, &promoCode)
+	} else {
+		return "", "", api.BadRequest("cart session required")
+	}
+
+	if err == nil {
+		return cartID, promoCode, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", "", fmt.Errorf("loading cart: %w", err)
+	}
+
+	cartID = "crt_" + uuid.NewString()
+	nowStr := time.Now().UTC().Format(dtcTimeFormat)
+	var ownerArg, guestArg any
+	if ownerID != "" {
+		ownerArg = ownerID
+	} else {
+		guestArg = guestTokenHash
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO dtc_carts (id, owner_id, guest_token_hash, promo_code, created_at, updated_at)
+VALUES (?, ?, ?, '', ?, ?)`,
+		cartID, ownerArg, guestArg, nowStr, nowStr,
+	); err != nil {
+		return "", "", fmt.Errorf("creating cart: %w", err)
+	}
+	return cartID, "", nil
+}
+
+func (s *StoreApp) loadCartItems(ctx context.Context, cartID string) ([]CartItemView, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT ci.id, ci.variant_id, p.slug, p.title, v.title, v.sku,
+	ci.quantity, v.price_cents, v.currency, v.stock_on_hand
+FROM dtc_cart_items ci
+JOIN dtc_variants v ON v.id = ci.variant_id
+JOIN dtc_products p ON p.id = v.product_id
+WHERE ci.cart_id = ? AND v.active = ? AND p.active = ?
+ORDER BY ci.created_at ASC`, cartID, true, true)
+	if err != nil {
+		return nil, fmt.Errorf("loading cart items: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	items := []CartItemView{}
+	type rawItem struct {
+		view        CartItemView
+		currency    string
+		stockOnHand int64
+	}
+	var rawList []rawItem
+
+	for rows.Next() {
+		var r rawItem
+		if err := rows.Scan(
+			&r.view.ID, &r.view.VariantID, &r.view.ProductSlug, &r.view.ProductTitle,
+			&r.view.VariantTitle, &r.view.SKU, &r.view.Quantity, &r.view.UnitPriceCents,
+			&r.currency, &r.stockOnHand,
+		); err != nil {
+			return nil, err
+		}
+		rawList = append(rawList, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, r := range rawList {
+		unit, err := money.NewFromCode(r.view.UnitPriceCents, r.currency)
+		if err != nil {
+			return nil, err
+		}
+		line, err := unit.Mul(r.view.Quantity)
+		if err != nil {
+			return nil, err
+		}
+		held, err := s.holdsMgr.ActiveQuantity(ctx, "sku", r.view.VariantID)
+		if err != nil {
+			return nil, err
+		}
+		r.view.UnitPriceDisplay = unit.Format()
+		r.view.LineTotalCents = line.Amount
+		r.view.LineTotalDisplay = line.Format()
+		r.view.AvailableStock = max(r.stockOnHand-held, 0)
+		items = append(items, r.view)
+	}
+	return items, nil
+}
+
+func (s *StoreApp) buildCartView(ctx context.Context, cartID, promoCode string) (CartView, error) {
+	items, err := s.loadCartItems(ctx, cartID)
+	if err != nil {
+		return CartView{}, err
+	}
+	pricing, err := s.PriceCart(ctx, items, promoCode)
+	if err != nil {
+		return CartView{}, err
+	}
+	var count int64
+	for _, it := range items {
+		count += it.Quantity
+	}
+	return CartView{
+		ID:        cartID,
+		PromoCode: promoCode,
+		ItemCount: count,
+		Items:     items,
+		Pricing:   pricing,
+	}, nil
+}
+
+func (s *StoreApp) getActiveVariant(ctx context.Context, variantID string) (Variant, error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT id, product_id, sku, title, price_cents, currency, stock_on_hand, active, created_at, updated_at
+FROM dtc_variants WHERE id = ? AND active = ?`, variantID, true)
+	v, err := scanVariant(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Variant{}, api.NotFound("variant not found")
+		}
+		return Variant{}, err
+	}
+	return v, nil
+}
+
+func (s *StoreApp) getPromoCode(ctx context.Context, code string) (PromoCode, error) {
+	var (
+		p       PromoCode
+		expRaw  sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx, `
+SELECT code, kind, value, min_subtotal_cents, active, expires_at
+FROM dtc_promo_codes WHERE code = ?`, strings.ToUpper(strings.TrimSpace(code)),
+	).Scan(&p.Code, &p.Kind, &p.Value, &p.MinSubtotalCents, &p.Active, &expRaw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return PromoCode{}, admin.ErrNotFound
+		}
+		return PromoCode{}, err
+	}
+	if expRaw.Valid && expRaw.String != "" {
+		if t, parseErr := time.Parse(dtcTimeFormat, expRaw.String); parseErr == nil {
+			p.ExpiresAt = &t
+		}
+	}
+	return p, nil
+}
+
+func (s *StoreApp) getOrderByID(ctx context.Context, id string) (Order, error) {
+	var (
+		ord        Order
+		ownerID    sql.NullString
+		addrJSON   string
+		holdsJSON  string
+		createdRaw string
+		updatedRaw string
+	)
+	err := s.db.QueryRowContext(ctx, `
+SELECT id, order_number, owner_id, email, status, currency,
+	subtotal_cents, discount_cents, tax_cents, shipping_cents, total_cents,
+	shipping_address_json, payment_provider, payment_intent_id, hold_ids_json,
+	created_at, updated_at
+FROM dtc_orders WHERE id = ?`, id).Scan(
+		&ord.ID, &ord.OrderNumber, &ownerID, &ord.Email, &ord.Status, &ord.Currency,
+		&ord.SubtotalCents, &ord.DiscountCents, &ord.TaxCents, &ord.ShippingCents, &ord.TotalCents,
+		&addrJSON, &ord.PaymentProvider, &ord.PaymentIntentID, &holdsJSON,
+		&createdRaw, &updatedRaw,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Order{}, admin.ErrNotFound
+		}
+		return Order{}, err
+	}
+	ord.OwnerID = ownerID.String
+	_ = json.Unmarshal([]byte(addrJSON), &ord.ShippingAddress)
+	_ = json.Unmarshal([]byte(holdsJSON), &ord.HoldIDs)
+	ord.CreatedAt, _ = time.Parse(dtcTimeFormat, createdRaw)
+	ord.UpdatedAt, _ = time.Parse(dtcTimeFormat, updatedRaw)
+	ord.SubtotalDisplay = formatMoneyMinor(ord.SubtotalCents, ord.Currency)
+	ord.DiscountDisplay = formatMoneyMinor(ord.DiscountCents, ord.Currency)
+	ord.TaxDisplay = formatMoneyMinor(ord.TaxCents, ord.Currency)
+	ord.ShippingDisplay = formatMoneyMinor(ord.ShippingCents, ord.Currency)
+	ord.TotalDisplay = formatMoneyMinor(ord.TotalCents, ord.Currency)
+
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, order_id, variant_id, sku_snapshot, title_snapshot, unit_price_cents, quantity, line_total_cents
+FROM dtc_order_items WHERE order_id = ?`, ord.ID)
+	if err != nil {
+		return Order{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	items := []OrderItem{}
+	for rows.Next() {
+		var it OrderItem
+		if scanErr := rows.Scan(
+			&it.ID, &it.OrderID, &it.VariantID, &it.SKUSnapshot, &it.TitleSnapshot,
+			&it.UnitPriceCents, &it.Quantity, &it.LineTotalCents,
+		); scanErr != nil {
+			return Order{}, scanErr
+		}
+		it.UnitPriceDisplay = formatMoneyMinor(it.UnitPriceCents, ord.Currency)
+		it.LineTotalDisplay = formatMoneyMinor(it.LineTotalCents, ord.Currency)
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return Order{}, err
+	}
+	ord.Items = items
+	return ord, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanProduct(sc rowScanner) (Product, error) {
+	var (
+		p          Product
+		createdRaw string
+		updatedRaw string
+	)
+	if err := sc.Scan(
+		&p.ID, &p.Slug, &p.Title, &p.Description, &p.ImageKey, &p.Active, &createdRaw, &updatedRaw,
+	); err != nil {
+		return Product{}, err
+	}
+	p.CreatedAt, _ = time.Parse(dtcTimeFormat, createdRaw)
+	p.UpdatedAt, _ = time.Parse(dtcTimeFormat, updatedRaw)
+	return p, nil
+}
+
+func scanVariant(sc rowScanner) (Variant, error) {
+	var (
+		v          Variant
+		createdRaw string
+		updatedRaw string
+	)
+	if err := sc.Scan(
+		&v.ID, &v.ProductID, &v.SKU, &v.Title, &v.PriceCents, &v.Currency,
+		&v.StockOnHand, &v.Active, &createdRaw, &updatedRaw,
+	); err != nil {
+		return Variant{}, err
+	}
+	v.CreatedAt, _ = time.Parse(dtcTimeFormat, createdRaw)
+	v.UpdatedAt, _ = time.Parse(dtcTimeFormat, updatedRaw)
+	return v, nil
+}
+
+func validateCheckoutInput(in CheckoutInput) error {
+	errs := map[string][]string{}
+	email := strings.TrimSpace(in.Email)
+	if email == "" || !strings.Contains(email, "@") {
+		errs["email"] = append(errs["email"], "valid email address is required")
+	}
+	if strings.TrimSpace(in.ShippingAddress.FullName) == "" {
+		errs["shipping_address.full_name"] = append(errs["shipping_address.full_name"], "full name is required")
+	}
+	if strings.TrimSpace(in.ShippingAddress.Line1) == "" {
+		errs["shipping_address.line1"] = append(errs["shipping_address.line1"], "street address is required")
+	}
+	if strings.TrimSpace(in.ShippingAddress.City) == "" {
+		errs["shipping_address.city"] = append(errs["shipping_address.city"], "city is required")
+	}
+	if strings.TrimSpace(in.ShippingAddress.State) == "" {
+		errs["shipping_address.state"] = append(errs["shipping_address.state"], "state or region is required")
+	}
+	if strings.TrimSpace(in.ShippingAddress.PostalCode) == "" {
+		errs["shipping_address.postal_code"] = append(errs["shipping_address.postal_code"], "postal code is required")
+	}
+	if len(strings.TrimSpace(in.ShippingAddress.Country)) != 2 {
+		errs["shipping_address.country"] = append(errs["shipping_address.country"], "2-letter ISO country code is required")
+	}
+	if len(errs) > 0 {
+		return api.UnprocessableEntity("please fix the highlighted checkout fields", errs)
+	}
+	return nil
+}
+
+func formatMoneyMinor(amount int64, code string) string {
+	m, err := money.NewFromCode(amount, code)
+	if err != nil {
+		return money.MustNew(amount, money.USD).Format()
+	}
+	return m.Format()
+}
+
+func escapeSQLiteLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}

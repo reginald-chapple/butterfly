@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {{ if .CSRFToken }}<meta name="csrf-token" content="{{ .CSRFToken }}">{{ end }}
+  <title>{{ if .Title }}{{ .Title }} — {{ end }}[[ .Title ]]</title>
+  <link rel="stylesheet" href="/static/butterfly.css">
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/butterfly-htmx.js" defer></script>
+</head>
+<body>
+  <nav class="bf-nav">
+    <div class="bf-nav-inner">
+      <a class="bf-brand" href="/">[[ .Title ]]</a>
+      <div class="bf-nav-links">
+        <a href="/">Shop</a>
+        <a href="/cart" id="nav-cart-badge" hx-get="/cart/badge" hx-trigger="load, cartUpdated from:body" hx-swap="innerHTML">Cart</a>
+        {{ if .Authenticated }}
+          <a href="/orders">Orders</a>
+          <span class="bf-muted">{{ .UserEmail }}</span>
+          <form method="post" action="/logout">
+            {{ csrfField .CSRFToken }}
+            <button type="submit" class="bf-btn bf-btn-secondary bf-btn-sm">Sign out</button>
+          </form>
+        {{ else }}
+          <a href="/login">Sign in</a>
+          <a href="/register" class="bf-btn bf-btn-sm">Create account</a>
+        {{ end }}
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    {{ template "content" . }}
+  </main>
+
+  <div id="butterfly-toasts" class="bf-toasts" aria-live="polite"></div>
+</body>
+</html>

@@ -1,0 +1,595 @@
+package main
+
+import (
+	"embed"
+	"errors"
+	"io/fs"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/web/htmx"
+)
+
+//go:embed templates
+var embeddedTemplates embed.FS
+
+const guestOrderCookie = "bf_guest_order"
+
+type homePageData struct {
+	Query    string
+	Products []Product
+}
+
+type productPageData struct {
+	Product  Product
+	Selected Variant
+	CartPage htmx.PageData
+}
+
+type cartPanelData struct {
+	Cart       CartView
+	PromoInput string
+}
+
+type checkoutFormData struct {
+	Email        string
+	FullName     string
+	Line1        string
+	Line2        string
+	City         string
+	State        string
+	PostalCode   string
+	Country      string
+	PaymentToken string
+}
+
+type checkoutPageData struct {
+	Cart         CartView
+	Form         checkoutFormData
+	IsDevGateway bool
+}
+
+type ordersPageData struct {
+	Orders []Order
+}
+
+type orderDetailPageData struct {
+	Order Order
+}
+
+type authFormData struct {
+	Email string
+	Next  string
+}
+
+func (s *StoreApp) registerWebRoutes(r *api.Router) error {
+	if err := htmx.MountStatic(r, "/static"); err != nil {
+		return err
+	}
+
+	tmplFS, err := fs.Sub(embeddedTemplates, "templates")
+	if err != nil {
+		return err
+	}
+	renderer, err := htmx.NewRenderer(tmplFS)
+	if err != nil {
+		return err
+	}
+
+	web := r.Group("", htmx.SecurityHeaders(), s.guestCartMiddleware()).ExcludeOpenAPI()
+
+	// Storefront Home & Search/Filter Grid
+	if err := web.HandleFunc(http.MethodGet, "/", func(w http.ResponseWriter, req *http.Request) {
+		query := strings.TrimSpace(req.URL.Query().Get("q"))
+		products, err := s.ListProducts(req.Context(), query)
+		if err != nil {
+			http.Error(w, "failed to load storefront", http.StatusInternalServerError)
+			return
+		}
+		pd := htmx.NewPageData(req, "Storefront", homePageData{
+			Query:    query,
+			Products: products,
+		})
+		if htmx.IsHTMX(req) {
+			_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/product_grid.html", "product_grid", pd)
+			return
+		}
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/home.html", pd)
+	}, api.WithName("web.home")); err != nil {
+		return err
+	}
+
+	// Product Detail Page
+	if err := web.HandleFunc(http.MethodGet, "/products/{slug}", func(w http.ResponseWriter, req *http.Request) {
+		product, err := s.GetProductBySlug(req.Context(), req.PathValue("slug"))
+		if err != nil {
+			http.NotFound(w, req)
+			return
+		}
+		var selected Variant
+		if len(product.Variants) > 0 {
+			selected = product.Variants[0]
+			if wanted := strings.TrimSpace(req.URL.Query().Get("variant_id")); wanted != "" {
+				for _, v := range product.Variants {
+					if v.ID == wanted {
+						selected = v
+						break
+					}
+				}
+			}
+		}
+
+		cart, _ := s.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		cartPD := htmx.NewPageData(req, "Cart", cartPanelData{Cart: cart, PromoInput: cart.PromoCode})
+
+		pd := htmx.NewPageData(req, product.Title, productPageData{
+			Product:  product,
+			Selected: selected,
+			CartPage: cartPD,
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/product.html", pd)
+	}, api.WithName("web.products.detail")); err != nil {
+		return err
+	}
+
+	// Live Variant Selector Fragment
+	if err := web.HandleFunc(http.MethodGet, "/products/{slug}/variant", func(w http.ResponseWriter, req *http.Request) {
+		product, err := s.GetProductBySlug(req.Context(), req.PathValue("slug"))
+		if err != nil || len(product.Variants) == 0 {
+			http.NotFound(w, req)
+			return
+		}
+		selected := product.Variants[0]
+		if wanted := strings.TrimSpace(req.URL.Query().Get("variant_id")); wanted != "" {
+			for _, v := range product.Variants {
+				if v.ID == wanted {
+					selected = v
+					break
+				}
+			}
+		}
+		pd := htmx.NewPageData(req, product.Title, productPageData{
+			Product:  product,
+			Selected: selected,
+		})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/variant_box.html", "variant_box", pd)
+	}, api.WithName("web.products.variant")); err != nil {
+		return err
+	}
+
+	// Navbar Live Cart Badge
+	if err := web.HandleFunc(http.MethodGet, "/cart/badge", func(w http.ResponseWriter, req *http.Request) {
+		cart, _ := s.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		pd := htmx.NewPageData(req, "", cart)
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/cart_badge.html", "cart_badge", pd)
+	}, api.WithName("web.cart.badge")); err != nil {
+		return err
+	}
+
+	// Cart Page / Fragment
+	if err := web.HandleFunc(http.MethodGet, "/cart", func(w http.ResponseWriter, req *http.Request) {
+		cart, err := s.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		if err != nil {
+			http.Error(w, "failed to load cart", http.StatusInternalServerError)
+			return
+		}
+		pd := htmx.NewPageData(req, "Cart", cartPanelData{Cart: cart, PromoInput: cart.PromoCode})
+		if htmx.IsHTMX(req) {
+			_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/cart_panel.html", "cart_panel", pd)
+			return
+		}
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/cart.html", pd)
+	}, api.WithName("web.cart.page")); err != nil {
+		return err
+	}
+
+	// Add Item to Cart
+	if err := web.HandleFunc(http.MethodPost, "/cart/items", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		variantID := strings.TrimSpace(req.PostForm.Get("variant_id"))
+		qty, err := strconv.ParseInt(strings.TrimSpace(req.PostForm.Get("quantity")), 10, 64)
+		if err != nil || qty <= 0 {
+			qty = 1
+		}
+
+		actor := cartActorFromContext(req.Context())
+		cart, addErr := s.AddCartItem(req.Context(), actor, variantID, qty)
+		if addErr != nil {
+			current, _ := s.GetCartView(req.Context(), actor)
+			pd := htmx.NewPageData(req, "Cart", cartPanelData{Cart: current, PromoInput: current.PromoCode})
+			pd.Errors = htmx.ExtractFormErrors(addErr)
+			if htmx.IsHTMX(req) {
+				_ = renderer.RenderValidationError(w, req, "partials/cart_panel.html", "cart_panel", pd, addErr)
+				return
+			}
+			_ = renderer.RenderPage(w, req, htmx.ValidationStatus(addErr), "pages/cart.html", pd)
+			return
+		}
+
+		if !htmx.IsHTMX(req) {
+			htmx.Redirect(w, req, "/cart")
+			return
+		}
+		_ = htmx.SetTriggerDetail(w, map[string]any{
+			"cartUpdated":     true,
+			"butterfly:toast": map[string]string{"level": "success", "message": "Added to cart"},
+		})
+		pd := htmx.NewPageData(req, "Cart", cartPanelData{Cart: cart, PromoInput: cart.PromoCode})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/cart_panel.html", "cart_panel", pd)
+	}, api.WithName("web.cart.items.add")); err != nil {
+		return err
+	}
+
+	// Increment / Decrement Cart Item Quantity
+	if err := web.HandleFunc(http.MethodPost, "/cart/items/{id}/qty", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		itemID := req.PathValue("id")
+		delta, _ := strconv.ParseInt(strings.TrimSpace(req.PostForm.Get("delta")), 10, 64)
+
+		actor := cartActorFromContext(req.Context())
+		current, err := s.GetCartView(req.Context(), actor)
+		if err != nil {
+			http.Error(w, "failed to load cart", http.StatusInternalServerError)
+			return
+		}
+
+		var nextQty int64
+		for _, it := range current.Items {
+			if it.ID == itemID {
+				nextQty = max(it.Quantity+delta, 0)
+				break
+			}
+		}
+
+		updated, upErr := s.UpdateCartItem(req.Context(), actor, itemID, nextQty)
+		if upErr != nil {
+			pd := htmx.NewPageData(req, "Cart", cartPanelData{Cart: current, PromoInput: current.PromoCode})
+			pd.Errors = htmx.ExtractFormErrors(upErr)
+			if htmx.IsHTMX(req) {
+				_ = renderer.RenderValidationError(w, req, "partials/cart_panel.html", "cart_panel", pd, upErr)
+				return
+			}
+			_ = renderer.RenderPage(w, req, htmx.ValidationStatus(upErr), "pages/cart.html", pd)
+			return
+		}
+
+		if !htmx.IsHTMX(req) {
+			htmx.Redirect(w, req, "/cart")
+			return
+		}
+		_ = htmx.SetTriggerDetail(w, map[string]any{"cartUpdated": true})
+		pd := htmx.NewPageData(req, "Cart", cartPanelData{Cart: updated, PromoInput: updated.PromoCode})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/cart_panel.html", "cart_panel", pd)
+	}, api.WithName("web.cart.items.qty")); err != nil {
+		return err
+	}
+
+	// Remove Cart Item (HTMX DELETE + progressive POST fallback)
+	removeItemHandler := func(w http.ResponseWriter, req *http.Request) {
+		actor := cartActorFromContext(req.Context())
+		updated, err := s.RemoveCartItem(req.Context(), actor, req.PathValue("id"))
+		if err != nil {
+			updated, _ = s.GetCartView(req.Context(), actor)
+		}
+		if !htmx.IsHTMX(req) {
+			htmx.Redirect(w, req, "/cart")
+			return
+		}
+		_ = htmx.SetTriggerDetail(w, map[string]any{
+			"cartUpdated":     true,
+			"butterfly:toast": map[string]string{"level": "info", "message": "Removed from cart"},
+		})
+		pd := htmx.NewPageData(req, "Cart", cartPanelData{Cart: updated, PromoInput: updated.PromoCode})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/cart_panel.html", "cart_panel", pd)
+	}
+	if err := web.HandleFunc(http.MethodDelete, "/cart/items/{id}", removeItemHandler, api.WithName("web.cart.items.delete")); err != nil {
+		return err
+	}
+	if err := web.HandleFunc(http.MethodPost, "/cart/items/{id}/remove", removeItemHandler, api.WithName("web.cart.items.remove")); err != nil {
+		return err
+	}
+
+	// Apply Promo Code
+	if err := web.HandleFunc(http.MethodPost, "/cart/promo", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		code := strings.TrimSpace(req.PostForm.Get("code"))
+		actor := cartActorFromContext(req.Context())
+
+		updated, promoErr := s.ApplyPromoCode(req.Context(), actor, code)
+		if promoErr != nil {
+			current, _ := s.GetCartView(req.Context(), actor)
+			pd := htmx.NewPageData(req, "Cart", cartPanelData{Cart: current, PromoInput: code})
+			pd.Errors = htmx.ExtractFormErrors(promoErr)
+			if htmx.IsHTMX(req) {
+				_ = renderer.RenderValidationError(w, req, "partials/cart_panel.html", "cart_panel", pd, promoErr)
+				return
+			}
+			_ = renderer.RenderPage(w, req, htmx.ValidationStatus(promoErr), "pages/cart.html", pd)
+			return
+		}
+
+		if !htmx.IsHTMX(req) {
+			htmx.Redirect(w, req, "/cart")
+			return
+		}
+		_ = htmx.SetTriggerDetail(w, map[string]any{
+			"cartUpdated":     true,
+			"butterfly:toast": map[string]string{"level": "success", "message": "Promo code updated"},
+		})
+		pd := htmx.NewPageData(req, "Cart", cartPanelData{Cart: updated, PromoInput: updated.PromoCode})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/cart_panel.html", "cart_panel", pd)
+	}, api.WithName("web.cart.promo")); err != nil {
+		return err
+	}
+
+	// Progressive Checkout Page & Submission
+	if err := web.HandleFunc(http.MethodGet, "/checkout", func(w http.ResponseWriter, req *http.Request) {
+		cart, err := s.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		if err != nil {
+			http.Error(w, "failed to load checkout", http.StatusInternalServerError)
+			return
+		}
+		form := checkoutFormData{
+			Country:      "US",
+			PaymentToken: payments.DevTokenOK,
+		}
+		if id, ok := session.IdentityFromContext(req.Context()); ok && id != nil {
+			form.Email = id.PrimaryEmail()
+		}
+		pd := htmx.NewPageData(req, "Checkout", checkoutPageData{
+			Cart:         cart,
+			Form:         form,
+			IsDevGateway: s.gateway.Name() == payments.DevProviderName,
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/checkout.html", pd)
+	}, api.WithName("web.checkout.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/checkout", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		form := checkoutFormData{
+			Email:        strings.TrimSpace(req.PostForm.Get("email")),
+			FullName:     strings.TrimSpace(req.PostForm.Get("full_name")),
+			Line1:        strings.TrimSpace(req.PostForm.Get("line1")),
+			Line2:        strings.TrimSpace(req.PostForm.Get("line2")),
+			City:         strings.TrimSpace(req.PostForm.Get("city")),
+			State:        strings.TrimSpace(req.PostForm.Get("state")),
+			PostalCode:   strings.TrimSpace(req.PostForm.Get("postal_code")),
+			Country:      strings.ToUpper(strings.TrimSpace(req.PostForm.Get("country"))),
+			PaymentToken: strings.TrimSpace(req.PostForm.Get("payment_token")),
+		}
+
+		actor := cartActorFromContext(req.Context())
+		result, coErr := s.Checkout(req.Context(), actor, CheckoutInput{
+			Email: form.Email,
+			ShippingAddress: ShippingAddress{
+				FullName:   form.FullName,
+				Line1:      form.Line1,
+				Line2:      form.Line2,
+				City:       form.City,
+				State:      form.State,
+				PostalCode: form.PostalCode,
+				Country:    form.Country,
+			},
+			PaymentToken: form.PaymentToken,
+		})
+		if coErr != nil {
+			cart, _ := s.GetCartView(req.Context(), actor)
+			pd := htmx.NewPageData(req, "Checkout", checkoutPageData{
+				Cart:         cart,
+				Form:         form,
+				IsDevGateway: s.gateway.Name() == payments.DevProviderName,
+			})
+			pd.Errors = htmx.ExtractFormErrors(coErr)
+			if htmx.IsHTMX(req) {
+				_ = renderer.RenderValidationError(w, req, "partials/checkout_form.html", "checkout_form", pd, coErr)
+				return
+			}
+			_ = renderer.RenderPage(w, req, htmx.ValidationStatus(coErr), "pages/checkout.html", pd)
+			return
+		}
+
+		// Allow unauthenticated guest shoppers to view their own receipt securely via a signed cookie.
+		if actor.ownerID == "" {
+			http.SetCookie(w, &http.Cookie{
+				Name:     guestOrderCookie,
+				Value:    s.cartSigner.Sign(result.Order.ID),
+				Path:     "/",
+				MaxAge:   3600,
+				HttpOnly: true,
+				Secure:   s.cookieSecure,
+				SameSite: http.SameSiteLaxMode,
+			})
+		}
+
+		htmx.Redirect(w, req, "/orders/"+result.Order.ID)
+	}, api.WithName("web.checkout.submit")); err != nil {
+		return err
+	}
+
+	// Order Detail / Receipt (owner/staff BOLA or signed guest receipt cookie)
+	if err := web.HandleFunc(http.MethodGet, "/orders/{id}", func(w http.ResponseWriter, req *http.Request) {
+		orderID := req.PathValue("id")
+		if actor, ok := session.IdentityFromContext(req.Context()); ok && actor != nil {
+			ord, err := s.GetOrderForActor(req.Context(), actor, orderID)
+			if err != nil {
+				var prob *api.Problem
+				if errors.As(err, &prob) {
+					http.Error(w, prob.Detail, prob.Status)
+					return
+				}
+				http.NotFound(w, req)
+				return
+			}
+			pd := htmx.NewPageData(req, "Order "+ord.OrderNumber, orderDetailPageData{Order: ord})
+			_ = renderer.RenderPage(w, req, http.StatusOK, "pages/order_detail.html", pd)
+			return
+		}
+
+		// Guest receipt verification via signed HttpOnly cookie.
+		if ck, err := req.Cookie(guestOrderCookie); err == nil {
+			if unsigned, uErr := s.cartSigner.Unsign(strings.TrimSpace(ck.Value)); uErr == nil && unsigned == orderID {
+				ord, oErr := s.getOrderByID(req.Context(), orderID)
+				if oErr == nil && ord.OwnerID == "" {
+					pd := htmx.NewPageData(req, "Order "+ord.OrderNumber, orderDetailPageData{Order: ord})
+					_ = renderer.RenderPage(w, req, http.StatusOK, "pages/order_detail.html", pd)
+					return
+				}
+			}
+		}
+
+		htmx.Redirect(w, req, "/login?next=/orders/"+orderID)
+	}, api.WithName("web.orders.detail")); err != nil {
+		return err
+	}
+
+	// Auth Pages (Login / Register automatically merge guest cart!)
+	if err := web.HandleFunc(http.MethodGet, "/login", func(w http.ResponseWriter, req *http.Request) {
+		if _, ok := session.IdentityFromContext(req.Context()); ok {
+			htmx.Redirect(w, req, "/")
+			return
+		}
+		pd := htmx.NewPageData(req, "Sign in", authFormData{
+			Next: htmx.SafeRedirectTarget(req.URL.Query().Get("next"), "/"),
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/login.html", pd)
+	}, api.WithName("web.login.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/login", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		email := strings.TrimSpace(req.PostForm.Get("email"))
+		password := req.PostForm.Get("password")
+		next := htmx.SafeRedirectTarget(req.PostForm.Get("next"), "/")
+
+		res, err := s.flows.Login(req.Context(), email, password, false, session.IssueOptions{
+			UserAgent: req.UserAgent(),
+		})
+		if err != nil {
+			pd := htmx.NewPageData(req, "Sign in", authFormData{Email: email, Next: next})
+			pd.Errors = htmx.FormErrors{
+				Detail: "Invalid email or password.",
+				Status: http.StatusUnprocessableEntity,
+			}
+			_ = renderer.RenderPage(w, req, http.StatusUnprocessableEntity, "pages/login.html", pd)
+			return
+		}
+
+		if actor := cartActorFromContext(req.Context()); actor.guestTokenHash != "" {
+			_ = s.MergeGuestCart(req.Context(), res.Identity.ID, actor.guestTokenHash)
+			s.clearGuestCartCookie(w)
+		}
+		s.sessions.SetBrowserCookies(w, res.Session)
+		htmx.Redirect(w, req, next)
+	}, api.WithName("web.login.submit")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodGet, "/register", func(w http.ResponseWriter, req *http.Request) {
+		if _, ok := session.IdentityFromContext(req.Context()); ok {
+			htmx.Redirect(w, req, "/")
+			return
+		}
+		pd := htmx.NewPageData(req, "Create account", authFormData{})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/register.html", pd)
+	}, api.WithName("web.register.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/register", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		email := strings.TrimSpace(req.PostForm.Get("email"))
+		password := req.PostForm.Get("password")
+
+		res, err := s.flows.Register(req.Context(), email, password, nil, false, session.IssueOptions{
+			UserAgent: req.UserAgent(),
+		})
+		if err != nil {
+			pd := htmx.NewPageData(req, "Create account", authFormData{Email: email})
+			switch {
+			case errors.Is(err, identity.ErrDuplicateIdentifier):
+				pd.Errors = htmx.FormErrors{
+					Detail: "An account with that email already exists.",
+					Status: http.StatusUnprocessableEntity,
+					Fields: map[string][]string{"email": {"already registered"}},
+				}
+			case errors.Is(err, flow.ErrWeakPassword):
+				pd.Errors = htmx.FormErrors{
+					Detail: "Please choose a stronger password (at least 8 characters).",
+					Status: http.StatusUnprocessableEntity,
+					Fields: map[string][]string{"password": {"must be at least 8 characters"}},
+				}
+			default:
+				pd.Errors = htmx.FormErrors{
+					Detail: "Please provide a valid email and password.",
+					Status: http.StatusUnprocessableEntity,
+				}
+			}
+			_ = renderer.RenderPage(w, req, http.StatusUnprocessableEntity, "pages/register.html", pd)
+			return
+		}
+
+		if actor := cartActorFromContext(req.Context()); actor.guestTokenHash != "" {
+			_ = s.MergeGuestCart(req.Context(), res.Identity.ID, actor.guestTokenHash)
+			s.clearGuestCartCookie(w)
+		}
+		s.sessions.SetBrowserCookies(w, res.Session)
+		htmx.Redirect(w, req, "/")
+	}, api.WithName("web.register.submit")); err != nil {
+		return err
+	}
+
+	// Authenticated Customer Routes
+	authed := web.Group("", htmx.RequireAuth("/login"))
+
+	if err := authed.HandleFunc(http.MethodPost, "/logout", func(w http.ResponseWriter, req *http.Request) {
+		if sess, ok := session.SessionFromContext(req.Context()); ok && sess != nil && sess.ID != "" {
+			_ = s.sessions.Revoke(req.Context(), sess.ID)
+		}
+		s.sessions.ClearBrowserCookies(w)
+		htmx.Redirect(w, req, "/")
+	}, api.WithName("web.logout")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodGet, "/orders", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		orders, err := s.ListOrdersForActor(req.Context(), actor)
+		if err != nil {
+			http.Error(w, "failed to load orders", http.StatusInternalServerError)
+			return
+		}
+		pd := htmx.NewPageData(req, "Orders", ordersPageData{Orders: orders})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/orders.html", pd)
+	}, api.WithName("web.orders.index")); err != nil {
+		return err
+	}
+
+	return nil
+}
