@@ -1,0 +1,209 @@
+package main
+
+import (
+	"[[ .ButterflyModule ]]/commerce/holds"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/db/migrate"
+)
+
+// RegisterMigrations registers Butterfly's reusable commerce primitive
+// migrations (payments, holds) and the project-owned food-delivery schema.
+// All DDL statements are compatible with both SQLite WAL and PostgreSQL.
+func (k *KitchenApp) RegisterMigrations(r *migrate.Registry) error {
+	return r.Register(
+		payments.Migration(),
+		holds.Migration(),
+		migrate.Migration{
+			App:         "food_delivery",
+			ID:          "0001_initial",
+			Description: "create food delivery dayparts, menu items, modifiers, zones, carts, orders, and kitchen settings tables",
+			Dependencies: []migrate.Key{
+				{App: "auth", ID: "0002_identity"},
+				{App: "auth", ID: "0005_perm"},
+				{App: payments.MigrationAppName, ID: "0001_initial"},
+				{App: holds.MigrationAppName, ID: "0001_initial"},
+			},
+			UpSQL: migrate.SQL{
+				Shared: `
+CREATE TABLE IF NOT EXISTS fd_dayparts (
+	id            TEXT    PRIMARY KEY,
+	slug          TEXT    NOT NULL UNIQUE,
+	name          TEXT    NOT NULL,
+	timezone      TEXT    NOT NULL DEFAULT 'America/New_York',
+	weekdays_json TEXT    NOT NULL DEFAULT '[0,1,2,3,4,5,6]',
+	start_minute  INTEGER NOT NULL,
+	end_minute    INTEGER NOT NULL,
+	active        BOOLEAN NOT NULL DEFAULT TRUE,
+	created_at    TEXT    NOT NULL,
+	updated_at    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fd_dayparts_active ON fd_dayparts (active, start_minute);
+
+CREATE TABLE IF NOT EXISTS fd_menu_items (
+	id          TEXT    PRIMARY KEY,
+	slug        TEXT    NOT NULL UNIQUE,
+	title       TEXT    NOT NULL,
+	description TEXT    NOT NULL DEFAULT '',
+	category    TEXT    NOT NULL DEFAULT 'Mains',
+	daypart_id  TEXT    NOT NULL REFERENCES fd_dayparts(id) ON DELETE RESTRICT,
+	price_cents BIGINT  NOT NULL,
+	currency    TEXT    NOT NULL DEFAULT 'USD',
+	active      BOOLEAN NOT NULL DEFAULT TRUE,
+	sort_order  INTEGER NOT NULL DEFAULT 0,
+	created_at  TEXT    NOT NULL,
+	updated_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fd_menu_items_active_sort ON fd_menu_items (active, sort_order, created_at);
+CREATE INDEX IF NOT EXISTS idx_fd_menu_items_daypart ON fd_menu_items (daypart_id);
+
+CREATE TABLE IF NOT EXISTS fd_modifier_groups (
+	id           TEXT    PRIMARY KEY,
+	menu_item_id TEXT    NOT NULL REFERENCES fd_menu_items(id) ON DELETE CASCADE,
+	name         TEXT    NOT NULL,
+	min_select   INTEGER NOT NULL DEFAULT 0,
+	max_select   INTEGER NOT NULL DEFAULT 0,
+	sort_order   INTEGER NOT NULL DEFAULT 0,
+	created_at   TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fd_modifier_groups_item ON fd_modifier_groups (menu_item_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS fd_modifier_options (
+	id                TEXT    PRIMARY KEY,
+	group_id          TEXT    NOT NULL REFERENCES fd_modifier_groups(id) ON DELETE CASCADE,
+	name              TEXT    NOT NULL,
+	price_delta_cents BIGINT  NOT NULL DEFAULT 0,
+	currency          TEXT    NOT NULL DEFAULT 'USD',
+	available         BOOLEAN NOT NULL DEFAULT TRUE,
+	sort_order        INTEGER NOT NULL DEFAULT 0,
+	created_at        TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fd_modifier_options_group ON fd_modifier_options (group_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS fd_delivery_zones (
+	id                 TEXT             PRIMARY KEY,
+	slug               TEXT             NOT NULL UNIQUE,
+	name               TEXT             NOT NULL,
+	priority           INTEGER          NOT NULL DEFAULT 10,
+	center_lat         DOUBLE PRECISION NOT NULL DEFAULT 0,
+	center_lng         DOUBLE PRECISION NOT NULL DEFAULT 0,
+	radius_meters      DOUBLE PRECISION NOT NULL DEFAULT 0,
+	polygon_json       TEXT             NOT NULL DEFAULT '[]',
+	delivery_fee_cents BIGINT           NOT NULL DEFAULT 0,
+	min_order_cents    BIGINT           NOT NULL DEFAULT 0,
+	currency           TEXT             NOT NULL DEFAULT 'USD',
+	extra_eta_minutes  INTEGER          NOT NULL DEFAULT 0,
+	active             BOOLEAN          NOT NULL DEFAULT TRUE,
+	created_at         TEXT             NOT NULL,
+	updated_at         TEXT             NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fd_delivery_zones_active_priority ON fd_delivery_zones (active, priority);
+
+CREATE TABLE IF NOT EXISTS fd_carts (
+	id                    TEXT             PRIMARY KEY,
+	owner_id              TEXT             REFERENCES auth_identities(id) ON DELETE CASCADE,
+	guest_token_hash      TEXT             UNIQUE,
+	order_mode            TEXT             NOT NULL DEFAULT 'pickup',
+	delivery_address_json TEXT             NOT NULL DEFAULT '{}',
+	delivery_lat          DOUBLE PRECISION,
+	delivery_lng          DOUBLE PRECISION,
+	tip_bps               BIGINT           NOT NULL DEFAULT 1500,
+	fixed_tip_cents       BIGINT,
+	created_at            TEXT             NOT NULL,
+	updated_at            TEXT             NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_fd_carts_owner ON fd_carts (owner_id);
+
+CREATE TABLE IF NOT EXISTS fd_cart_items (
+	id                    TEXT    PRIMARY KEY,
+	cart_id               TEXT    NOT NULL REFERENCES fd_carts(id) ON DELETE CASCADE,
+	menu_item_id          TEXT    NOT NULL REFERENCES fd_menu_items(id) ON DELETE CASCADE,
+	quantity              BIGINT  NOT NULL,
+	selected_options_json TEXT    NOT NULL DEFAULT '[]',
+	selection_signature   TEXT    NOT NULL DEFAULT '',
+	created_at            TEXT    NOT NULL,
+	updated_at            TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fd_cart_items_cart ON fd_cart_items (cart_id, created_at);
+
+CREATE TABLE IF NOT EXISTS fd_orders (
+	id                    TEXT             PRIMARY KEY,
+	order_number          TEXT             NOT NULL UNIQUE,
+	owner_id              TEXT             REFERENCES auth_identities(id) ON DELETE SET NULL,
+	customer_email        TEXT             NOT NULL,
+	customer_name         TEXT             NOT NULL DEFAULT '',
+	order_mode            TEXT             NOT NULL,
+	status                TEXT             NOT NULL,
+	payment_status        TEXT             NOT NULL DEFAULT 'pending',
+	currency              TEXT             NOT NULL DEFAULT 'USD',
+	subtotal_cents        BIGINT           NOT NULL,
+	delivery_fee_cents    BIGINT           NOT NULL DEFAULT 0,
+	tax_cents             BIGINT           NOT NULL DEFAULT 0,
+	tip_cents             BIGINT           NOT NULL DEFAULT 0,
+	total_cents           BIGINT           NOT NULL,
+	quoted_eta_minutes    INTEGER          NOT NULL DEFAULT 0,
+	delivery_zone_id      TEXT             NOT NULL DEFAULT '',
+	delivery_zone_name    TEXT             NOT NULL DEFAULT '',
+	delivery_address_json TEXT             NOT NULL DEFAULT '{}',
+	delivery_lat          DOUBLE PRECISION,
+	delivery_lng          DOUBLE PRECISION,
+	hold_id               TEXT             NOT NULL DEFAULT '',
+	payment_provider      TEXT             NOT NULL DEFAULT '',
+	payment_intent_id     TEXT             NOT NULL DEFAULT '',
+	notes                 TEXT             NOT NULL DEFAULT '',
+	created_at            TEXT             NOT NULL,
+	updated_at            TEXT             NOT NULL,
+	prepping_at           TEXT             NOT NULL DEFAULT '',
+	ready_at              TEXT             NOT NULL DEFAULT '',
+	out_for_delivery_at   TEXT             NOT NULL DEFAULT '',
+	completed_at          TEXT             NOT NULL DEFAULT '',
+	canceled_at           TEXT             NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_fd_orders_owner_created ON fd_orders (owner_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_fd_orders_status_created ON fd_orders (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_fd_orders_intent ON fd_orders (payment_intent_id);
+
+CREATE TABLE IF NOT EXISTS fd_order_items (
+	id                      TEXT   PRIMARY KEY,
+	order_id                TEXT   NOT NULL REFERENCES fd_orders(id) ON DELETE CASCADE,
+	menu_item_id            TEXT   NOT NULL,
+	title_snapshot          TEXT   NOT NULL,
+	base_price_cents        BIGINT NOT NULL,
+	modifiers_total_cents   BIGINT NOT NULL DEFAULT 0,
+	unit_price_cents        BIGINT NOT NULL,
+	quantity                BIGINT NOT NULL,
+	line_total_cents        BIGINT NOT NULL,
+	selected_modifiers_json TEXT   NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_fd_order_items_order ON fd_order_items (order_id);
+
+CREATE TABLE IF NOT EXISTS fd_kitchen_settings (
+	id                      TEXT    PRIMARY KEY,
+	manual_paused           BOOLEAN NOT NULL DEFAULT FALSE,
+	base_prep_minutes       INTEGER NOT NULL DEFAULT 15,
+	active_threshold        INTEGER NOT NULL DEFAULT 4,
+	step_tickets            INTEGER NOT NULL DEFAULT 2,
+	penalty_minutes         INTEGER NOT NULL DEFAULT 5,
+	max_prep_minutes        INTEGER NOT NULL DEFAULT 45,
+	pause_at_active_tickets INTEGER NOT NULL DEFAULT 20,
+	pacing_capacity         BIGINT  NOT NULL DEFAULT 30,
+	updated_at              TEXT    NOT NULL
+);
+`,
+			},
+			DownSQL: migrate.SQL{
+				Shared: `
+DROP TABLE IF EXISTS fd_kitchen_settings;
+DROP TABLE IF EXISTS fd_order_items;
+DROP TABLE IF EXISTS fd_orders;
+DROP TABLE IF EXISTS fd_cart_items;
+DROP TABLE IF EXISTS fd_carts;
+DROP TABLE IF EXISTS fd_delivery_zones;
+DROP TABLE IF EXISTS fd_modifier_options;
+DROP TABLE IF EXISTS fd_modifier_groups;
+DROP TABLE IF EXISTS fd_menu_items;
+DROP TABLE IF EXISTS fd_dayparts;
+`,
+			},
+		},
+	)
+}

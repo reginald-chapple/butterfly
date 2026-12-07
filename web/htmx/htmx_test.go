@@ -283,6 +283,11 @@ func TestRequireAuthAndCSPStaticAssets(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code, "asset %s", asset)
 		assert.NotEmpty(t, rec.Body.Bytes())
 		assert.Contains(t, rec.Header().Get("Cache-Control"), "max-age=")
+		if asset == "/static/butterfly-htmx.js" {
+			assert.Contains(t, rec.Body.String(), "data-bf-sse-url")
+			assert.Contains(t, rec.Body.String(), "data-bf-sse-event")
+			assert.Contains(t, rec.Body.String(), "EventSource")
+		}
 
 		headRec := httptest.NewRecorder()
 		r.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, asset, nil))

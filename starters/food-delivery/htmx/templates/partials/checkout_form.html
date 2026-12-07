@@ -1,0 +1,103 @@
+{{ define "checkout_form" }}
+<div class="bf-stack">
+  {{ if .Errors.Detail }}
+    <div class="bf-alert bf-alert-error" role="alert">{{ .Errors.Detail }}</div>
+  {{ end }}
+
+  <div class="bf-card bf-stack">
+    <h2>Tip Your Team</h2>
+    <div class="bf-row">
+      <form method="post" action="/checkout/tip" hx-post="/checkout/tip" hx-target="#checkout-form-container" hx-swap="innerHTML">
+        {{ csrfField .CSRFToken }}
+        <input type="hidden" name="tip_bps" value="1500">
+        <button type="submit" class="bf-btn bf-btn-sm{{ if ne .Data.Cart.TipBps 1500 }} bf-btn-secondary{{ end }}">15%</button>
+      </form>
+      <form method="post" action="/checkout/tip" hx-post="/checkout/tip" hx-target="#checkout-form-container" hx-swap="innerHTML">
+        {{ csrfField .CSRFToken }}
+        <input type="hidden" name="tip_bps" value="2000">
+        <button type="submit" class="bf-btn bf-btn-sm{{ if ne .Data.Cart.TipBps 2000 }} bf-btn-secondary{{ end }}">20%</button>
+      </form>
+      <form method="post" action="/checkout/tip" hx-post="/checkout/tip" hx-target="#checkout-form-container" hx-swap="innerHTML">
+        {{ csrfField .CSRFToken }}
+        <input type="hidden" name="tip_bps" value="2500">
+        <button type="submit" class="bf-btn bf-btn-sm{{ if ne .Data.Cart.TipBps 2500 }} bf-btn-secondary{{ end }}">25%</button>
+      </form>
+      <form method="post" action="/checkout/tip" hx-post="/checkout/tip" hx-target="#checkout-form-container" hx-swap="innerHTML" class="bf-row">
+        {{ csrfField .CSRFToken }}
+        <input type="text" name="fixed_tip_dollars" class="bf-input" placeholder="Custom $" aria-label="Custom tip dollars" value="{{ if .Data.Cart.FixedTipCents }}{{ dollarsFromCents .Data.Cart.FixedTipCents }}{{ end }}">
+        <button type="submit" class="bf-btn bf-btn-secondary bf-btn-sm">Apply Custom</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="bf-card">
+    <h2>Order Summary</h2>
+    <div class="bf-stack">
+      <div class="bf-row"><span>Fulfillment Mode</span><strong>{{ .Data.Cart.OrderMode }}</strong></div>
+      <div class="bf-row"><span>Subtotal</span><strong>{{ .Data.Cart.Pricing.SubtotalDisplay }}</strong></div>
+      <div class="bf-row"><span>Delivery Fee</span><strong>{{ .Data.Cart.Pricing.DeliveryFeeDisplay }}</strong></div>
+      <div class="bf-row"><span>Tax</span><strong>{{ .Data.Cart.Pricing.TaxDisplay }}</strong></div>
+      <div class="bf-row"><span>Tip</span><strong>{{ .Data.Cart.Pricing.TipDisplay }}</strong></div>
+      <div class="bf-row"><strong>Total Due</strong><strong>{{ .Data.Cart.Pricing.TotalDisplay }}</strong></div>
+    </div>
+  </div>
+
+  <form method="post"
+        action="/checkout"
+        hx-post="/checkout"
+        hx-target="#checkout-form-container"
+        hx-swap="innerHTML"
+        class="bf-card bf-stack">
+    {{ csrfField .CSRFToken }}
+    <input type="hidden" name="order_mode" value="{{ .Data.Cart.OrderMode }}">
+
+    <div class="bf-field">
+      <label for="co-email">Email for Receipt &amp; Live Tracker</label>
+      <input id="co-email" name="email" type="email" required class="bf-input{{ if hasError .Errors "email" }} is-invalid{{ end }}" value="{{ .Data.Email }}">
+      {{ if hasError .Errors "email" }}<span class="bf-field-error">{{ firstError .Errors "email" }}</span>{{ end }}
+    </div>
+
+    <div class="bf-field">
+      <label for="co-name">Name</label>
+      <input id="co-name" name="customer_name" type="text" class="bf-input" value="{{ .Data.CustomerName }}" placeholder="Alex Diner">
+    </div>
+
+    {{ if isDelivery .Data.Cart.OrderMode }}
+      <div class="bf-field">
+        <label for="co-line1">Delivery Address</label>
+        <input id="co-line1" name="line1" type="text" class="bf-input" value="{{ .Data.Cart.DeliveryAddress.Line1 }}" placeholder="123 Market St">
+      </div>
+      <div class="bf-row">
+        <div class="bf-field">
+          <label for="co-lat">Latitude</label>
+          <input id="co-lat" name="lat" type="text" class="bf-input" value="{{ if .Data.Cart.DeliveryPoint }}{{ .Data.Cart.DeliveryPoint.Lat }}{{ else }}37.7790{{ end }}">
+        </div>
+        <div class="bf-field">
+          <label for="co-lng">Longitude</label>
+          <input id="co-lng" name="lng" type="text" class="bf-input" value="{{ if .Data.Cart.DeliveryPoint }}{{ .Data.Cart.DeliveryPoint.Lng }}{{ else }}-122.4194{{ end }}">
+        </div>
+      </div>
+      {{ if hasError .Errors "location" }}<span class="bf-field-error">{{ firstError .Errors "location" }}</span>{{ end }}
+      {{ if hasError .Errors "min_order" }}<span class="bf-field-error">{{ firstError .Errors "min_order" }}</span>{{ end }}
+    {{ end }}
+
+    <div class="bf-field">
+      <label for="co-notes">Kitchen / Delivery Notes</label>
+      <textarea id="co-notes" name="notes" rows="2" class="bf-textarea">{{ .Data.Notes }}</textarea>
+    </div>
+
+    {{ if .Data.IsDevGateway }}
+      <div class="bf-field">
+        <label for="co-pay">DevGateway Test Card</label>
+        <select id="co-pay" name="payment_token" class="bf-select">
+          <option value="tok_dev_ok"{{ if ne .Data.PaymentToken "tok_dev_decline" }} selected{{ end }}>Approve Test Card (tok_dev_ok)</option>
+          <option value="tok_dev_decline"{{ if eq .Data.PaymentToken "tok_dev_decline" }} selected{{ end }}>Decline Test Card (tok_dev_decline)</option>
+        </select>
+        {{ if hasError .Errors "payment_token" }}<span class="bf-field-error">{{ firstError .Errors "payment_token" }}</span>{{ end }}
+      </div>
+    {{ end }}
+
+    <button type="submit" class="bf-btn">Place Order ({{ .Data.Cart.Pricing.TotalDisplay }})</button>
+  </form>
+</div>
+{{ end }}

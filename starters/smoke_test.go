@@ -169,6 +169,25 @@ func TestScaffoldSmokeGate(t *testing.T) {
 					} {
 						assert.Contains(t, doc.Paths, required, "missing expected service OpenAPI path %q", required)
 					}
+				case "food-delivery":
+					for _, required := range []string{
+						"/realtime/events",
+						"/api/v1/menu",
+						"/api/v1/zones/check",
+						"/api/v1/cart",
+						"/api/v1/cart/items",
+						"/api/v1/cart/mode",
+						"/api/v1/cart/items/{id}",
+						"/api/v1/checkout",
+						"/api/v1/payments/webhook/{provider}",
+						"/api/v1/orders",
+						"/api/v1/orders/{id}",
+						"/api/v1/kitchen/tickets",
+						"/api/v1/kitchen/tickets/{id}/advance",
+						"/api/v1/kitchen/throttle",
+					} {
+						assert.Contains(t, doc.Paths, required, "missing expected food-delivery OpenAPI path %q", required)
+					}
 				}
 
 				// HTML/HTMX/static routes must NEVER leak into OpenAPI.
@@ -183,6 +202,15 @@ func TestScaffoldSmokeGate(t *testing.T) {
 					"/checkout",
 					"/orders",
 					"/orders/{id}",
+					"/orders/{id}/tracker",
+					"/menu/{id}/customize",
+					"/menu/{id}/price",
+					"/menu/mode-bar",
+					"/mode",
+					"/kitchen",
+					"/kitchen/board",
+					"/kitchen/tickets/{id}/advance",
+					"/kitchen/throttle",
 					"/products/{slug}",
 					"/products/{slug}/variant",
 					"/services/{slug}",

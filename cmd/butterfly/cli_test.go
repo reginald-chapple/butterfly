@@ -37,6 +37,7 @@ func TestCLIStartersStartProjectAndStartApp(t *testing.T) {
 	assert.Contains(t, listOut.String(), "minimal")
 	assert.Contains(t, listOut.String(), "dtc")
 	assert.Contains(t, listOut.String(), "service")
+	assert.Contains(t, listOut.String(), "food-delivery")
 	assert.Contains(t, listOut.String(), "htmx, headless")
 
 	// 2. `butterfly startproject` creates a project and prints Next steps.

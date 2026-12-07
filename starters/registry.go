@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"butterfly/starters/dtc"
+	fooddelivery "butterfly/starters/food-delivery"
 	"butterfly/starters/minimal"
 	"butterfly/starters/service"
 )
@@ -84,6 +85,14 @@ var builtinStarters = []Starter{
 		Summary:   "Level 2 starter: Services & add-ons, DST-safe slot generation with buffers, atomic slot holds & conflict exclusion, deposits & prepaid packages, reminder tasks, auth/perm staff portal, OpenAPI 3.1, and optional HTMX slot picker.",
 		Templates: []string{TemplateHTMX, TemplateHeadless},
 		FS:        service.FS,
+	},
+	{
+		Name:      "food-delivery",
+		Level:     3,
+		Title:     "Food & Local Delivery (Live KDS)",
+		Summary:   "Level 3 starter: Menu dayparts & modifier pricing, geofenced delivery zones, kitchen load throttling, atomic pacing holds, auth-aware realtime SSE order tracker & Kitchen Display System (KDS), OpenAPI 3.1, and optional HTMX storefront.",
+		Templates: []string{TemplateHTMX, TemplateHeadless},
+		FS:        fooddelivery.FS,
 	},
 }
 

@@ -1,0 +1,387 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/auth/perm"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/commerce/dispatch"
+)
+
+type cartContextKey struct{}
+
+// HealthResponse is returned by GET /healthz.
+type HealthResponse struct {
+	Status string `json:"status"`
+}
+
+// ListMenuRequest holds optional query parameters for GET /api/v1/menu.
+type ListMenuRequest struct {
+	Query         string `query:"q"`
+	AvailableOnly bool   `query:"available_only"`
+}
+
+// ListMenuResponse returns dayparts, active menu items, and current kitchen settings.
+type ListMenuResponse struct {
+	Dayparts []DaypartView   `json:"dayparts"`
+	Items    []MenuItem      `json:"items"`
+	Kitchen  KitchenSettings `json:"kitchen"`
+}
+
+// CheckZoneRequest holds coordinates for POST /api/v1/zones/check.
+type CheckZoneRequest struct {
+	Lat float64 `json:"lat"`
+	Lng float64 `json:"lng"`
+}
+
+// AddCartItemRequest adds a menu item with selected modifier option IDs to the cart.
+type AddCartItemRequest struct {
+	MenuItemID        string   `json:"menu_item_id" validate:"required"`
+	Quantity          int64    `json:"quantity" validate:"required,min=1,max=50"`
+	SelectedOptionIDs []string `json:"selected_option_ids,omitempty"`
+}
+
+// CartItemIDRequest identifies a cart line item by path ID.
+type CartItemIDRequest struct {
+	ID string `path:"id" validate:"required"`
+}
+
+// ListOrdersResponse wraps customer orders.
+type ListOrdersResponse struct {
+	Items []Order `json:"items"`
+}
+
+// OrderIDRequest holds the order ID path parameter.
+type OrderIDRequest struct {
+	ID string `path:"id" validate:"required"`
+}
+
+// ListKitchenTicketsRequest holds optional query filters for GET /api/v1/kitchen/tickets.
+type ListKitchenTicketsRequest struct {
+	IncludeCompleted bool `query:"include_completed"`
+}
+
+// ListKitchenTicketsResponse wraps KDS tickets and current kitchen throttle settings.
+type ListKitchenTicketsResponse struct {
+	Tickets []Order         `json:"tickets"`
+	Kitchen KitchenSettings `json:"kitchen"`
+}
+
+// AdvanceTicketRequest advances a KDS ticket to its next valid stage or explicit status.
+type AdvanceTicketRequest struct {
+	ID     string `path:"id" validate:"required"`
+	Status string `json:"status,omitempty" validate:"omitempty,oneof=received prepping ready out_for_delivery completed canceled"`
+}
+
+// RegisterRoutes mounts /healthz, the pure headless /api/v1/* food-delivery
+// JSON API (with RBAC-protected /api/v1/kitchen/* KDS routes), and optional
+// HTMX storefront/KDS routes.
+func (k *KitchenApp) RegisterRoutes(r *api.Router) error {
+	if err := api.Get(r, "/healthz", func(context.Context, api.Empty) (HealthResponse, error) {
+		return HealthResponse{Status: "ok"}, nil
+	},
+		api.WithName("healthz"),
+		api.WithSummary("Liveness and readiness probe"),
+		api.WithTags("system"),
+	); err != nil {
+		return err
+	}
+
+	v1 := r.Group("/api/v1")
+
+	// Public menu browsing and delivery zone eligibility check.
+	if err := api.Get(v1, "/menu", k.handleListMenuAPI,
+		api.WithName("menu.list"),
+		api.WithSummary("List menu items with live daypart availability and modifier groups"),
+		api.WithTags("menu"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(v1, "/zones/check", k.handleCheckZoneAPI,
+		api.WithName("zones.check"),
+		api.WithSummary("Check delivery zone eligibility, fees, minimum order, and live ETA"),
+		api.WithTags("zones"),
+	); err != nil {
+		return err
+	}
+
+	// Cart and checkout endpoints support signed guest cookies/tokens and authenticated sessions.
+	cartGroup := v1.Group("", k.guestCartMiddleware())
+	if err := api.Get(cartGroup, "/cart", k.handleGetCartAPI,
+		api.WithName("cart.get"),
+		api.WithSummary("Get current cart with live modifier pricing, delivery fees, tip, and ETA"),
+		api.WithTags("cart"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(cartGroup, "/cart/items", k.handleAddCartItemAPI,
+		api.WithName("cart.items.add"),
+		api.WithSummary("Add a customized menu item to the cart after daypart and modifier validation"),
+		api.WithTags("cart"),
+		api.WithStatus(http.StatusCreated),
+	); err != nil {
+		return err
+	}
+	if err := api.Patch(cartGroup, "/cart/mode", k.handleUpdateCartModeAPI,
+		api.WithName("cart.mode.update"),
+		api.WithSummary("Switch order mode (delivery/pickup/dine_in), delivery location, or tip"),
+		api.WithTags("cart"),
+	); err != nil {
+		return err
+	}
+	if err := api.Delete(cartGroup, "/cart/items/{id}", k.handleDeleteCartItemAPI,
+		api.WithName("cart.items.delete"),
+		api.WithSummary("Remove a line item from the cart"),
+		api.WithTags("cart"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(cartGroup, "/checkout", k.handleCheckoutAPI,
+		api.WithName("checkout.create"),
+		api.WithSummary("Validate menu/zone/kitchen load, acquire pacing hold, charge payment, and emit KDS ticket"),
+		api.WithTags("checkout"),
+		api.WithStatus(http.StatusCreated),
+	); err != nil {
+		return err
+	}
+
+	// Payment provider webhooks verify raw body signatures directly.
+	if err := v1.HandleFunc(http.MethodPost, "/payments/webhook/{provider}", k.handlePaymentWebhookAPI,
+		api.WithName("payments.webhook"),
+		api.WithSummary("Receive signed, idempotent payment provider webhook events"),
+		api.WithTags("payments"),
+	); err != nil {
+		return err
+	}
+
+	// Authenticated customer order endpoints with strict owner-or-staff BOLA enforcement.
+	ordersGroup := v1.Group("", session.RequireAuth())
+	if err := api.Get(ordersGroup, "/orders", k.handleListOrdersAPI,
+		api.WithName("orders.list"),
+		api.WithSummary("List the authenticated diner's orders"),
+		api.WithTags("orders"),
+	); err != nil {
+		return err
+	}
+	if err := api.Get(ordersGroup, "/orders/{id}", k.handleGetOrderAPI,
+		api.WithName("orders.get"),
+		api.WithSummary("Retrieve an order by ID (owner or kitchen.manage staff only)"),
+		api.WithTags("orders"),
+	); err != nil {
+		return err
+	}
+
+	// Back-of-house KDS & throttle endpoints guarded by auth/perm RBAC (kitchen.manage).
+	kitchenGroup := v1.Group("/kitchen", perm.Require(k.perms, permKitchenManage))
+	if err := api.Get(kitchenGroup, "/tickets", k.handleListKitchenTicketsAPI,
+		api.WithName("kitchen.tickets.list"),
+		api.WithSummary("List active Kitchen Display System (KDS) tickets and throttle status"),
+		api.WithTags("kitchen"),
+	); err != nil {
+		return err
+	}
+	if err := api.Post(kitchenGroup, "/tickets/{id}/advance", k.handleAdvanceTicketAPI,
+		api.WithName("kitchen.tickets.advance"),
+		api.WithSummary("Bump a KDS ticket to its next valid mode-aware status and push live SSE updates"),
+		api.WithTags("kitchen"),
+	); err != nil {
+		return err
+	}
+	if err := api.Patch(kitchenGroup, "/throttle", k.handleUpdateThrottleAPI,
+		api.WithName("kitchen.throttle.update"),
+		api.WithSummary("Update live kitchen prep throttle policy or pause toggle"),
+		api.WithTags("kitchen"),
+	); err != nil {
+		return err
+	}
+
+	return k.registerWebRoutes(r)
+}
+
+func (k *KitchenApp) guestCartMiddleware() api.Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			actor := k.resolveCartActor(w, r)
+			ctx := context.WithValue(r.Context(), cartContextKey{}, actor)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+func (k *KitchenApp) resolveCartActor(w http.ResponseWriter, r *http.Request) cartActor {
+	var actor cartActor
+	if id, ok := session.IdentityFromContext(r.Context()); ok && id != nil {
+		actor.ownerID = id.ID
+	}
+
+	var signed string
+	if hdr := strings.TrimSpace(r.Header.Get(guestCartHeader)); hdr != "" {
+		signed = hdr
+	} else if ck, err := r.Cookie(guestCartCookie); err == nil {
+		signed = strings.TrimSpace(ck.Value)
+	}
+
+	if hash, ok := k.VerifyGuestCartToken(signed); ok {
+		actor.guestTokenHash = hash
+		actor.signedGuestTok = signed
+	}
+
+	if actor.ownerID == "" && actor.guestTokenHash == "" {
+		if tok, hash, err := k.MintGuestCartToken(); err == nil {
+			actor.signedGuestTok = tok
+			actor.guestTokenHash = hash
+			k.setGuestCartCookie(w, tok)
+			w.Header().Set(guestCartHeader, tok)
+		}
+	}
+	return actor
+}
+
+func (k *KitchenApp) setGuestCartCookie(w http.ResponseWriter, signedToken string) {
+	if w == nil || signedToken == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     guestCartCookie,
+		Value:    signedToken,
+		Path:     "/",
+		MaxAge:   int((30 * 24 * time.Hour).Seconds()),
+		HttpOnly: true,
+		Secure:   k.cookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (k *KitchenApp) clearGuestCartCookie(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     guestCartCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+		HttpOnly: true,
+		Secure:   k.cookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func cartActorFromContext(ctx context.Context) cartActor {
+	if v, ok := ctx.Value(cartContextKey{}).(cartActor); ok {
+		return v
+	}
+	if id, ok := session.IdentityFromContext(ctx); ok && id != nil {
+		return cartActor{ownerID: id.ID}
+	}
+	return cartActor{}
+}
+
+func (k *KitchenApp) handleListMenuAPI(ctx context.Context, req ListMenuRequest) (ListMenuResponse, error) {
+	items, dayparts, err := k.ListMenu(ctx, req.Query, req.AvailableOnly)
+	if err != nil {
+		return ListMenuResponse{}, err
+	}
+	settings, err := k.GetKitchenSettings(ctx)
+	if err != nil {
+		return ListMenuResponse{}, err
+	}
+	return ListMenuResponse{
+		Dayparts: dayparts,
+		Items:    items,
+		Kitchen:  settings,
+	}, nil
+}
+
+func (k *KitchenApp) handleCheckZoneAPI(ctx context.Context, req CheckZoneRequest) (ZoneCheckResult, error) {
+	return k.CheckDeliveryZone(ctx, dispatch.Point{Lat: req.Lat, Lng: req.Lng})
+}
+
+func (k *KitchenApp) handleGetCartAPI(ctx context.Context, _ api.Empty) (CartView, error) {
+	return k.GetCartView(ctx, cartActorFromContext(ctx))
+}
+
+func (k *KitchenApp) handleAddCartItemAPI(ctx context.Context, req AddCartItemRequest) (CartView, error) {
+	return k.AddCartItem(ctx, cartActorFromContext(ctx), req.MenuItemID, req.Quantity, req.SelectedOptionIDs)
+}
+
+func (k *KitchenApp) handleUpdateCartModeAPI(ctx context.Context, req UpdateCartModeInput) (CartView, error) {
+	return k.UpdateCartMode(ctx, cartActorFromContext(ctx), req)
+}
+
+func (k *KitchenApp) handleDeleteCartItemAPI(ctx context.Context, req CartItemIDRequest) (CartView, error) {
+	return k.RemoveCartItem(ctx, cartActorFromContext(ctx), req.ID)
+}
+
+func (k *KitchenApp) handleCheckoutAPI(ctx context.Context, req CheckoutInput) (CheckoutResult, error) {
+	return k.Checkout(ctx, cartActorFromContext(ctx), req)
+}
+
+func (k *KitchenApp) handlePaymentWebhookAPI(w http.ResponseWriter, r *http.Request) {
+	provider := strings.TrimSpace(r.PathValue("provider"))
+	ev, err := k.HandlePaymentWebhook(r.Context(), provider, r)
+	if err != nil {
+		if prob, ok := err.(*api.Problem); ok {
+			api.WriteProblem(w, r, prob)
+			return
+		}
+		api.WriteProblem(w, r, api.InternalServerError())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"received":   true,
+		"event_id":   ev.ID,
+		"event_type": ev.Type,
+	})
+}
+
+func (k *KitchenApp) handleListOrdersAPI(ctx context.Context, _ api.Empty) (ListOrdersResponse, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return ListOrdersResponse{}, api.Unauthorized("authentication required")
+	}
+	items, err := k.ListOrdersForOwner(ctx, actor.ID)
+	if err != nil {
+		return ListOrdersResponse{}, err
+	}
+	return ListOrdersResponse{Items: items}, nil
+}
+
+func (k *KitchenApp) handleGetOrderAPI(ctx context.Context, req OrderIDRequest) (Order, error) {
+	actor, ok := session.IdentityFromContext(ctx)
+	if !ok || actor == nil {
+		return Order{}, api.Unauthorized("authentication required")
+	}
+	return k.GetOrderForActor(ctx, actor, req.ID)
+}
+
+func (k *KitchenApp) handleListKitchenTicketsAPI(ctx context.Context, req ListKitchenTicketsRequest) (ListKitchenTicketsResponse, error) {
+	tickets, err := k.ListActiveTickets(ctx, req.IncludeCompleted)
+	if err != nil {
+		return ListKitchenTicketsResponse{}, err
+	}
+	settings, err := k.GetKitchenSettings(ctx)
+	if err != nil {
+		return ListKitchenTicketsResponse{}, err
+	}
+	return ListKitchenTicketsResponse{
+		Tickets: tickets,
+		Kitchen: settings,
+	}, nil
+}
+
+func (k *KitchenApp) handleAdvanceTicketAPI(ctx context.Context, req AdvanceTicketRequest) (Order, error) {
+	return k.AdvanceTicket(ctx, req.ID, dispatch.TicketStatus(strings.TrimSpace(req.Status)))
+}
+
+func (k *KitchenApp) handleUpdateThrottleAPI(ctx context.Context, req UpdateThrottleInput) (KitchenSettings, error) {
+	return k.UpdateThrottle(ctx, req)
+}

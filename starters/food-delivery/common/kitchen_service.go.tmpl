@@ -1,0 +1,2700 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"[[ .ButterflyModule ]]/admin"
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/perm"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/checks"
+	"[[ .ButterflyModule ]]/cli"
+	"[[ .ButterflyModule ]]/commerce/dispatch"
+	"[[ .ButterflyModule ]]/commerce/holds"
+	"[[ .ButterflyModule ]]/commerce/money"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/db"
+	"[[ .ButterflyModule ]]/db/migrate"
+	"[[ .ButterflyModule ]]/mail"
+	"[[ .ButterflyModule ]]/realtime"
+	"[[ .ButterflyModule ]]/tasks"
+	"[[ .ButterflyModule ]]/signing"
+)
+
+const (
+	fdTimeFormat        = "2006-01-02T15:04:05.000000000Z"
+	guestCartCookie     = "bf_fd_cart"
+	guestCartHeader     = "X-Cart-Token"
+	guestCartSalt       = "butterfly.food_delivery.guest_cart"
+	defaultCurrency     = "USD"
+	defaultTaxBps       = int64(825) // 8.25%
+	defaultTipBps       = int64(1500)
+	defaultHoldTTL      = 15 * time.Minute
+	maxCartItemQty      = int64(50)
+	permKitchenManage   = "kitchen.manage"
+	kitchenStaffRole    = "kitchen_staff"
+	kdsTicketsTopic     = "kds:tickets"
+	orderTopicPrefix    = "order:"
+	kitchenSettingsID   = "default"
+	defaultPacingCap    = int64(30)
+)
+
+// DaypartView represents a persisted menu daypart availability window.
+type DaypartView struct {
+	ID          string         `json:"id"`
+	Slug        string         `json:"slug"`
+	Name        string         `json:"name"`
+	Timezone    string         `json:"timezone"`
+	Weekdays    []time.Weekday `json:"weekdays"`
+	StartMinute int            `json:"start_minute"`
+	EndMinute   int            `json:"end_minute"`
+	Active      bool           `json:"active"`
+	ActiveNow   bool           `json:"active_now"`
+}
+
+// ToDispatch converts DaypartView into a commerce/dispatch.Daypart.
+func (d DaypartView) ToDispatch() dispatch.Daypart {
+	return dispatch.Daypart{
+		ID:          d.ID,
+		Name:        d.Name,
+		Timezone:    d.Timezone,
+		Weekdays:    slices.Clone(d.Weekdays),
+		StartMinute: d.StartMinute,
+		EndMinute:   d.EndMinute,
+	}
+}
+
+// MenuModifierOption is a selectable customization option for a menu item.
+type MenuModifierOption struct {
+	ID                string `json:"id"`
+	GroupID           string `json:"group_id"`
+	Name              string `json:"name"`
+	PriceDeltaCents   int64  `json:"price_delta_cents"`
+	PriceDeltaDisplay string `json:"price_delta_display"`
+	Currency          string `json:"currency"`
+	Available         bool   `json:"available"`
+}
+
+// MenuModifierGroup defines a customization group attached to a menu item.
+type MenuModifierGroup struct {
+	ID        string               `json:"id"`
+	Name      string               `json:"name"`
+	MinSelect int                  `json:"min_select"`
+	MaxSelect int                  `json:"max_select"`
+	Options   []MenuModifierOption `json:"options"`
+}
+
+// MenuItem represents a dish with its daypart availability and modifier groups.
+type MenuItem struct {
+	ID                 string              `json:"id"`
+	Slug               string              `json:"slug"`
+	Title              string              `json:"title"`
+	Description        string              `json:"description"`
+	Category           string              `json:"category"`
+	DaypartID          string              `json:"daypart_id"`
+	DaypartName        string              `json:"daypart_name,omitempty"`
+	PriceCents         int64               `json:"price_cents"`
+	PriceDisplay       string              `json:"price_display"`
+	Currency           string              `json:"currency"`
+	Active             bool                `json:"active"`
+	AvailableNow       bool                `json:"available_now"`
+	NextAvailableLabel string              `json:"next_available_label,omitempty"`
+	ModifierGroups     []MenuModifierGroup `json:"modifier_groups,omitempty"`
+	CreatedAt          time.Time           `json:"created_at"`
+	UpdatedAt          time.Time           `json:"updated_at"`
+}
+
+// DeliveryZoneView represents a persisted local delivery zone.
+type DeliveryZoneView struct {
+	ID                 string           `json:"id"`
+	Slug               string           `json:"slug"`
+	Name               string           `json:"name"`
+	Priority           int              `json:"priority"`
+	Center             dispatch.Point   `json:"center"`
+	RadiusMeters       float64          `json:"radius_meters,omitempty"`
+	Polygon            []dispatch.Point `json:"polygon,omitempty"`
+	DeliveryFeeCents   int64            `json:"delivery_fee_cents"`
+	DeliveryFeeDisplay string           `json:"delivery_fee_display"`
+	MinOrderCents      int64            `json:"min_order_cents"`
+	MinOrderDisplay    string           `json:"min_order_display"`
+	Currency           string           `json:"currency"`
+	ExtraETAMinutes    int              `json:"extra_eta_minutes"`
+	Active             bool             `json:"active"`
+	CreatedAt          time.Time        `json:"created_at"`
+	UpdatedAt          time.Time        `json:"updated_at"`
+}
+
+// ToDispatch converts DeliveryZoneView to a commerce/dispatch.DeliveryZone.
+func (z DeliveryZoneView) ToDispatch() (dispatch.DeliveryZone, error) {
+	fee, err := money.NewFromCode(z.DeliveryFeeCents, z.Currency)
+	if err != nil {
+		return dispatch.DeliveryZone{}, err
+	}
+	minOrd, err := money.NewFromCode(z.MinOrderCents, z.Currency)
+	if err != nil {
+		return dispatch.DeliveryZone{}, err
+	}
+	return dispatch.DeliveryZone{
+		ID:           z.ID,
+		Name:         z.Name,
+		Priority:     z.Priority,
+		Center:       z.Center,
+		RadiusMeters: z.RadiusMeters,
+		Polygon:      slices.Clone(z.Polygon),
+		DeliveryFee:  fee,
+		MinOrder:     minOrd,
+		ExtraETA:     time.Duration(z.ExtraETAMinutes) * time.Minute,
+	}, nil
+}
+
+// DeliveryAddress captures a local delivery destination address.
+type DeliveryAddress struct {
+	Line1        string `json:"line1,omitempty" validate:"max=160"`
+	Line2        string `json:"line2,omitempty" validate:"max=160"`
+	City         string `json:"city,omitempty" validate:"max=80"`
+	State        string `json:"state,omitempty" validate:"max=80"`
+	PostalCode   string `json:"postal_code,omitempty" validate:"max=32"`
+	Instructions string `json:"instructions,omitempty" validate:"max=240"`
+}
+
+// ZoneCheckResult reports zone eligibility, fees, and current delivery ETA.
+type ZoneCheckResult struct {
+	Deliverable bool              `json:"deliverable"`
+	Zone        DeliveryZoneView  `json:"zone"`
+	ETA         dispatch.ETAQuote `json:"eta"`
+}
+
+// KitchenSettings holds live operational throttle parameters and manual pause state.
+type KitchenSettings struct {
+	ManualPaused         bool      `json:"manual_paused"`
+	BasePrepMinutes      int       `json:"base_prep_minutes"`
+	ActiveThreshold      int       `json:"active_threshold"`
+	StepTickets          int       `json:"step_tickets"`
+	PenaltyMinutes       int       `json:"penalty_minutes"`
+	MaxPrepMinutes       int       `json:"max_prep_minutes"`
+	PauseAtActiveTickets int       `json:"pause_at_active_tickets"`
+	PacingCapacity       int64     `json:"pacing_capacity"`
+	ActiveTickets        int       `json:"active_tickets"`
+	UpdatedAt            time.Time `json:"updated_at"`
+}
+
+// ThrottlePolicy converts KitchenSettings to dispatch.ThrottlePolicy.
+func (s KitchenSettings) ThrottlePolicy() dispatch.ThrottlePolicy {
+	return dispatch.ThrottlePolicy{
+		BasePrepMinutes:      s.BasePrepMinutes,
+		ActiveThreshold:      s.ActiveThreshold,
+		StepTickets:          s.StepTickets,
+		PenaltyMinutes:       s.PenaltyMinutes,
+		MaxPrepMinutes:       s.MaxPrepMinutes,
+		PauseAtActiveTickets: s.PauseAtActiveTickets,
+	}
+}
+
+// CartItemView is a live-priced line item inside a diner's cart.
+type CartItemView struct {
+	ID                string                      `json:"id"`
+	MenuItemID        string                      `json:"menu_item_id"`
+	MenuItemSlug      string                      `json:"menu_item_slug"`
+	Title             string                      `json:"title"`
+	Quantity          int64                       `json:"quantity"`
+	BasePriceCents    int64                       `json:"base_price_cents"`
+	ModifiersCents    int64                       `json:"modifiers_cents"`
+	UnitPriceCents    int64                       `json:"unit_price_cents"`
+	UnitPriceDisplay  string                      `json:"unit_price_display"`
+	LineTotalCents    int64                       `json:"line_total_cents"`
+	LineTotalDisplay  string                      `json:"line_total_display"`
+	SelectedOptionIDs []string                    `json:"selected_option_ids"`
+	SelectedModifiers []dispatch.SelectedModifier `json:"selected_modifiers"`
+	AvailableNow      bool                        `json:"available_now"`
+}
+
+// CartPricing holds exact server-computed totals produced via commerce/money
+// and commerce/dispatch.
+type CartPricing struct {
+	Currency           string `json:"currency"`
+	SubtotalCents      int64  `json:"subtotal_cents"`
+	SubtotalDisplay    string `json:"subtotal_display"`
+	DeliveryFeeCents   int64  `json:"delivery_fee_cents"`
+	DeliveryFeeDisplay string `json:"delivery_fee_display"`
+	MinOrderCents      int64  `json:"min_order_cents"`
+	MinOrderDisplay    string `json:"min_order_display,omitempty"`
+	MeetsMinOrder      bool   `json:"meets_min_order"`
+	TaxCents           int64  `json:"tax_cents"`
+	TaxDisplay         string `json:"tax_display"`
+	TipCents           int64  `json:"tip_cents"`
+	TipDisplay         string `json:"tip_display"`
+	TotalCents         int64  `json:"total_cents"`
+	TotalDisplay       string `json:"total_display"`
+}
+
+// CartView represents the diner's current cart with live mode, zone, ETA, and totals.
+type CartView struct {
+	ID              string            `json:"id"`
+	OrderMode       dispatch.OrderMode `json:"order_mode"`
+	DeliveryAddress DeliveryAddress   `json:"delivery_address"`
+	DeliveryPoint   *dispatch.Point   `json:"delivery_point,omitempty"`
+	MatchedZone     *DeliveryZoneView `json:"matched_zone,omitempty"`
+	TipBps          int64             `json:"tip_bps"`
+	FixedTipCents   *int64            `json:"fixed_tip_cents,omitempty"`
+	ItemCount       int64             `json:"item_count"`
+	Items           []CartItemView    `json:"items"`
+	Pricing         CartPricing       `json:"pricing"`
+	ETA             *dispatch.ETAQuote `json:"eta,omitempty"`
+	KitchenPaused   bool              `json:"kitchen_paused"`
+	GuestToken      string            `json:"guest_token,omitempty"`
+}
+
+// UpdateCartModeInput switches fulfillment mode, delivery coordinates/address, or tip selection.
+type UpdateCartModeInput struct {
+	OrderMode       string           `json:"order_mode" validate:"required,oneof=delivery pickup dine_in"`
+	DeliveryAddress *DeliveryAddress `json:"delivery_address,omitempty"`
+	Lat             *float64         `json:"lat,omitempty"`
+	Lng             *float64         `json:"lng,omitempty"`
+	TipBps          *int64           `json:"tip_bps,omitempty"`
+	FixedTipCents   *int64           `json:"fixed_tip_cents,omitempty"`
+}
+
+// CheckoutInput is the strict client checkout payload. Every price, modifier
+// delta, delivery fee, tax, and tip is computed server-side.
+type CheckoutInput struct {
+	Email           string           `json:"email" validate:"required,email"`
+	CustomerName    string           `json:"customer_name,omitempty" validate:"max=120"`
+	OrderMode       string           `json:"order_mode,omitempty" validate:"omitempty,oneof=delivery pickup dine_in"`
+	DeliveryAddress *DeliveryAddress `json:"delivery_address,omitempty"`
+	Lat             *float64         `json:"lat,omitempty"`
+	Lng             *float64         `json:"lng,omitempty"`
+	TipBps          *int64           `json:"tip_bps,omitempty"`
+	FixedTipCents   *int64           `json:"fixed_tip_cents,omitempty"`
+	PaymentToken    string           `json:"payment_token,omitempty"`
+	Notes           string           `json:"notes,omitempty" validate:"max=400"`
+}
+
+// OrderItem is an immutable line-item snapshot saved on checkout.
+type OrderItem struct {
+	ID                string                      `json:"id"`
+	OrderID           string                      `json:"order_id"`
+	MenuItemID        string                      `json:"menu_item_id"`
+	TitleSnapshot     string                      `json:"title_snapshot"`
+	BasePriceCents    int64                       `json:"base_price_cents"`
+	ModifiersCents    int64                       `json:"modifiers_cents"`
+	UnitPriceCents    int64                       `json:"unit_price_cents"`
+	UnitPriceDisplay  string                      `json:"unit_price_display"`
+	Quantity          int64                       `json:"quantity"`
+	LineTotalCents    int64                       `json:"line_total_cents"`
+	LineTotalDisplay  string                      `json:"line_total_display"`
+	SelectedModifiers []dispatch.SelectedModifier `json:"selected_modifiers"`
+}
+
+// Order represents a persisted customer order and live KDS kitchen ticket.
+type Order struct {
+	ID                 string                 `json:"id"`
+	OrderNumber        string                 `json:"order_number"`
+	OwnerID            string                 `json:"owner_id,omitempty"`
+	CustomerEmail      string                 `json:"customer_email"`
+	CustomerName       string                 `json:"customer_name,omitempty"`
+	OrderMode          dispatch.OrderMode     `json:"order_mode"`
+	Status             dispatch.TicketStatus  `json:"status"`
+	NextStatus         dispatch.TicketStatus  `json:"next_status,omitempty"`
+	Stages             []dispatch.TicketStatus `json:"stages,omitempty"`
+	PaymentStatus      string                 `json:"payment_status"`
+	Currency           string                 `json:"currency"`
+	SubtotalCents      int64                  `json:"subtotal_cents"`
+	SubtotalDisplay    string                 `json:"subtotal_display"`
+	DeliveryFeeCents   int64                  `json:"delivery_fee_cents"`
+	DeliveryFeeDisplay string                 `json:"delivery_fee_display"`
+	TaxCents           int64                  `json:"tax_cents"`
+	TaxDisplay         string                 `json:"tax_display"`
+	TipCents           int64                  `json:"tip_cents"`
+	TipDisplay         string                 `json:"tip_display"`
+	TotalCents         int64                  `json:"total_cents"`
+	TotalDisplay       string                 `json:"total_display"`
+	QuotedETAMinutes   int                    `json:"quoted_eta_minutes"`
+	DeliveryZoneID     string                 `json:"delivery_zone_id,omitempty"`
+	DeliveryZoneName   string                 `json:"delivery_zone_name,omitempty"`
+	DeliveryAddress    DeliveryAddress        `json:"delivery_address"`
+	DeliveryPoint      *dispatch.Point        `json:"delivery_point,omitempty"`
+	HoldID             string                 `json:"-"`
+	PaymentProvider    string                 `json:"payment_provider"`
+	PaymentIntentID    string                 `json:"payment_intent_id"`
+	Notes              string                 `json:"notes,omitempty"`
+	Items              []OrderItem            `json:"items,omitempty"`
+	CreatedAt          time.Time              `json:"created_at"`
+	UpdatedAt          time.Time              `json:"updated_at"`
+	PreppingAt         string                 `json:"prepping_at,omitempty"`
+	ReadyAt            string                 `json:"ready_at,omitempty"`
+	OutForDeliveryAt   string                 `json:"out_for_delivery_at,omitempty"`
+	CompletedAt        string                 `json:"completed_at,omitempty"`
+	CanceledAt         string                 `json:"canceled_at,omitempty"`
+}
+
+// CheckoutResult combines the created Order/KDS ticket with payment intent metadata.
+type CheckoutResult struct {
+	Order        Order  `json:"order"`
+	ClientSecret string `json:"client_secret,omitempty"`
+}
+
+// UpdateThrottleInput updates live kitchen throttle parameters or manual pause state.
+type UpdateThrottleInput struct {
+	ManualPaused         *bool  `json:"manual_paused,omitempty"`
+	BasePrepMinutes      *int   `json:"base_prep_minutes,omitempty"`
+	ActiveThreshold      *int   `json:"active_threshold,omitempty"`
+	StepTickets          *int   `json:"step_tickets,omitempty"`
+	PenaltyMinutes       *int   `json:"penalty_minutes,omitempty"`
+	MaxPrepMinutes       *int   `json:"max_prep_minutes,omitempty"`
+	PauseAtActiveTickets *int   `json:"pause_at_active_tickets,omitempty"`
+	PacingCapacity       *int64 `json:"pacing_capacity,omitempty"`
+}
+
+// OrderEventPayload is broadcast over realtime.Hub on kds.ticket.created and order.updated.
+type OrderEventPayload struct {
+	OrderID          string                `json:"order_id"`
+	OrderNumber      string                `json:"order_number"`
+	OrderMode        dispatch.OrderMode    `json:"order_mode"`
+	Status           dispatch.TicketStatus `json:"status"`
+	NextStatus       dispatch.TicketStatus `json:"next_status,omitempty"`
+	QuotedETAMinutes int                   `json:"quoted_eta_minutes"`
+	UpdatedAt        time.Time             `json:"updated_at"`
+}
+
+// KitchenOption customizes KitchenApp construction (primarily for tests).
+type KitchenOption func(*KitchenApp)
+
+// WithGateway overrides the payment gateway instead of reading environment vars.
+func WithGateway(gw payments.Gateway) KitchenOption {
+	return func(k *KitchenApp) { k.gateway = gw }
+}
+
+// WithClock overrides the clock used for daypart evaluation, holds, and timestamps.
+func WithClock(fn func() time.Time) KitchenOption {
+	return func(k *KitchenApp) { k.clock = fn }
+}
+
+// WithTaxBps overrides the sales tax rate in basis points (default 825 = 8.25%).
+func WithTaxBps(bps int64) KitchenOption {
+	return func(k *KitchenApp) { k.taxBps = bps }
+}
+
+// KitchenApp is the self-contained Level 3 food-delivery Butterfly module owning
+// dayparts, menu items, modifiers, geofenced delivery zones, guest-to-user cart
+// merging, kitchen load throttling, KDS ticket transitions, auth-aware SSE
+// publishing, headless API routes, admin resources, and idempotent seeding.
+type KitchenApp struct {
+	db         *db.DB
+	tasksMgr   *tasks.Manager
+	mailer     *mail.Mailer
+	hub        *realtime.Hub
+	flows      *flow.Service
+	sessions   *session.Manager
+	identities *identity.Store
+	perms      *perm.Service
+
+	gateway      payments.Gateway
+	eventStore   *payments.EventStore
+	holdsMgr     *holds.Manager
+	cartSigner   *signing.Signer
+	cookieSecure bool
+
+	taxBps  int64
+	holdTTL time.Duration
+	clock   func() time.Time
+}
+
+var (
+	_ app.App              = (*KitchenApp)(nil)
+	_ app.Initializer      = (*KitchenApp)(nil)
+	_ migrate.Registrar    = (*KitchenApp)(nil)
+	_ api.RouteRegistrar   = (*KitchenApp)(nil)
+	_ tasks.Registrar      = (*KitchenApp)(nil)
+	_ admin.Registrar      = (*KitchenApp)(nil)
+	_ checks.Registrar     = (*KitchenApp)(nil)
+	_ cli.CommandRegistrar = (*KitchenApp)(nil)
+)
+
+// NewKitchenApp constructs a KitchenApp with sensible local-delivery defaults.
+func NewKitchenApp(opts ...KitchenOption) *KitchenApp {
+	k := &KitchenApp{
+		taxBps:  defaultTaxBps,
+		holdTTL: defaultHoldTTL,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(k)
+		}
+	}
+	return k
+}
+
+// Name returns the unique Butterfly app name.
+func (k *KitchenApp) Name() string { return "food_delivery" }
+
+// Gateway returns the wired payment gateway.
+func (k *KitchenApp) Gateway() payments.Gateway { return k.gateway }
+
+// Hub returns the wired *realtime.Hub.
+func (k *KitchenApp) Hub() *realtime.Hub { return k.hub }
+
+func (k *KitchenApp) now() time.Time {
+	if k.clock != nil {
+		return k.clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// Init resolves Butterfly core services and initializes commerce primitives.
+func (k *KitchenApp) Init(_ context.Context, e *app.Engine) error {
+	database, ok := app.Resolve[*db.DB](e)
+	if !ok {
+		return fmt.Errorf("food_delivery app requires *db.DB")
+	}
+	k.db = database
+
+	if mgr, ok := app.Resolve[*tasks.Manager](e); ok {
+		k.tasksMgr = mgr
+	}
+	if m, ok := app.Resolve[*mail.Mailer](e); ok {
+		k.mailer = m
+	}
+	if h, ok := app.Resolve[*realtime.Hub](e); ok {
+		k.hub = h
+	}
+	if fs, ok := app.Resolve[*flow.Service](e); ok {
+		k.flows = fs
+	}
+	if sm, ok := app.Resolve[*session.Manager](e); ok {
+		k.sessions = sm
+	}
+	if ids, ok := app.Resolve[*identity.Store](e); ok {
+		k.identities = ids
+	}
+	if ps, ok := app.Resolve[*perm.Service](e); ok {
+		k.perms = ps
+	}
+
+	if k.gateway == nil {
+		gw, err := buildPaymentGatewayFromEnv()
+		if err != nil {
+			return fmt.Errorf("food_delivery: initializing payment gateway: %w", err)
+		}
+		k.gateway = gw
+	}
+
+	evStore, err := payments.NewEventStore(database)
+	if err != nil {
+		return fmt.Errorf("food_delivery: initializing payment event store: %w", err)
+	}
+	k.eventStore = evStore
+
+	holdsMgr, err := holds.NewManager(database, holds.WithTaskManager(k.tasksMgr))
+	if err != nil {
+		return fmt.Errorf("food_delivery: initializing holds manager: %w", err)
+	}
+	k.holdsMgr = holdsMgr
+
+	cfg := e.Config()
+	k.cookieSecure = cfg.Security.CookieSecure && cfg.IsProduction()
+
+	if strings.TrimSpace(cfg.Security.SecretKey) != "" {
+		signer, err := signing.NewSignerFromString(
+			cfg.Security.SecretKey,
+			signing.WithSalt(guestCartSalt),
+			signing.WithFallbackKeyStrings(cfg.Security.SecretKeyFallbacks...),
+		)
+		if err != nil {
+			return fmt.Errorf("food_delivery: initializing guest cart signer: %w", err)
+		}
+		k.cartSigner = signer
+	} else {
+		ephemeral := make([]byte, 32)
+		if _, err := rand.Read(ephemeral); err != nil {
+			return fmt.Errorf("food_delivery: generating ephemeral guest cart key: %w", err)
+		}
+		signer, err := signing.NewSigner(ephemeral, signing.WithSalt(guestCartSalt))
+		if err != nil {
+			return fmt.Errorf("food_delivery: initializing ephemeral guest cart signer: %w", err)
+		}
+		k.cartSigner = signer
+	}
+
+	return nil
+}
+
+// RegisterTasks registers commerce/holds background expiration tasks.
+func (k *KitchenApp) RegisterTasks(m *tasks.Manager) error {
+	k.tasksMgr = m
+	if k.holdsMgr != nil {
+		return k.holdsMgr.RegisterTasks(m)
+	}
+	return nil
+}
+
+// RegisterChecks registers deploy-only commerce.E001 blocking DevGateway in prod.
+func (k *KitchenApp) RegisterChecks(r *checks.Registry) error {
+	return r.Register(payments.DevCheck(k.gateway))
+}
+
+// -----------------------------------------------------------------------------
+// Realtime SSE Topic Authorization & Kitchen RBAC
+// -----------------------------------------------------------------------------
+
+// AuthorizeTopic implements realtime.TopicAuthorizer with strict BOLA & RBAC:
+//   - "kds:tickets": requires active identity holding kitchen.manage (or staff/superuser).
+//   - "order:<id>": requires ownership of the order or kitchen.manage (or staff/superuser).
+//   - All other non-user topics are denied by default.
+func (k *KitchenApp) AuthorizeTopic(ctx context.Context, actor *identity.Identity, topic string) bool {
+	if actor == nil || !actor.IsActive() {
+		return false
+	}
+	if topic == kdsTicketsTopic {
+		return k.canManageKitchen(ctx, actor)
+	}
+	if strings.HasPrefix(topic, orderTopicPrefix) {
+		orderID := strings.TrimSpace(strings.TrimPrefix(topic, orderTopicPrefix))
+		if orderID == "" || k.db == nil {
+			return false
+		}
+		var ownerID sql.NullString
+		err := k.db.QueryRowContext(ctx, `SELECT owner_id FROM fd_orders WHERE id = ?`, orderID).Scan(&ownerID)
+		if err != nil {
+			return false
+		}
+		if ownerID.Valid && ownerID.String == actor.ID {
+			return true
+		}
+		return k.canManageKitchen(ctx, actor)
+	}
+	return false
+}
+
+func (k *KitchenApp) canManageKitchen(ctx context.Context, actor *identity.Identity) bool {
+	if actor == nil || !actor.IsActive() {
+		return false
+	}
+	if actor.IsSuperuser || actor.IsStaff {
+		return true
+	}
+	if k.perms != nil {
+		allowed, err := k.perms.HasPermission(ctx, actor, permKitchenManage)
+		if err == nil && allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// -----------------------------------------------------------------------------
+// Menu, Dayparts & Delivery Zones
+// -----------------------------------------------------------------------------
+
+// ListDayparts returns all active dayparts evaluated at k.now().
+func (k *KitchenApp) ListDayparts(ctx context.Context) ([]DaypartView, error) {
+	rows, err := k.db.QueryContext(ctx, `
+SELECT id, slug, name, timezone, weekdays_json, start_minute, end_minute, active
+FROM fd_dayparts WHERE active = ? ORDER BY start_minute ASC, name ASC`, true)
+	if err != nil {
+		return nil, fmt.Errorf("listing dayparts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	now := k.now()
+	out := []DaypartView{}
+	for rows.Next() {
+		dp, scanErr := scanDaypart(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		activeNow, _ := dp.ToDispatch().IsActiveAt(now)
+		dp.ActiveNow = activeNow
+		out = append(out, dp)
+	}
+	return out, rows.Err()
+}
+
+// ListMenu returns active menu items with daypart availability, next-available
+// labels for off-daypart dishes, and nested modifier groups/options.
+func (k *KitchenApp) ListMenu(ctx context.Context, search string, availableOnly bool) ([]MenuItem, []DaypartView, error) {
+	dayparts, err := k.ListDayparts(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	dpByID := make(map[string]DaypartView, len(dayparts))
+	for _, dp := range dayparts {
+		dpByID[dp.ID] = dp
+	}
+
+	query := `
+SELECT id, slug, title, description, category, daypart_id, price_cents, currency, active, created_at, updated_at
+FROM fd_menu_items WHERE active = ?`
+	args := []any{true}
+	if q := strings.TrimSpace(search); q != "" {
+		like := "%" + escapeSQLiteLike(strings.ToLower(q)) + "%"
+		query += ` AND (LOWER(title) LIKE ? ESCAPE '\' OR LOWER(description) LIKE ? ESCAPE '\' OR LOWER(category) LIKE ? ESCAPE '\')`
+		args = append(args, like, like, like)
+	}
+	query += ` ORDER BY sort_order ASC, created_at ASC`
+
+	rows, err := k.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing menu items: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	rawItems := []MenuItem{}
+	for rows.Next() {
+		item, scanErr := scanMenuItem(rows)
+		if scanErr != nil {
+			return nil, nil, scanErr
+		}
+		rawItems = append(rawItems, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	now := k.now()
+	items := make([]MenuItem, 0, len(rawItems))
+	for _, item := range rawItems {
+		if err := k.hydrateMenuItem(ctx, &item, dpByID, now); err != nil {
+			return nil, nil, err
+		}
+		if availableOnly && !item.AvailableNow {
+			continue
+		}
+		items = append(items, item)
+	}
+	return items, dayparts, nil
+}
+
+// GetMenuItem loads a single active menu item by ID or slug with modifier groups.
+func (k *KitchenApp) GetMenuItem(ctx context.Context, idOrSlug string) (MenuItem, error) {
+	key := strings.TrimSpace(idOrSlug)
+	if key == "" {
+		return MenuItem{}, api.NotFound("menu item not found")
+	}
+	row := k.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, category, daypart_id, price_cents, currency, active, created_at, updated_at
+FROM fd_menu_items WHERE (id = ? OR slug = ?) AND active = ?`, key, key, true)
+
+	item, err := scanMenuItem(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return MenuItem{}, api.NotFound("menu item not found")
+		}
+		return MenuItem{}, fmt.Errorf("loading menu item %q: %w", key, err)
+	}
+	dayparts, err := k.ListDayparts(ctx)
+	if err != nil {
+		return MenuItem{}, err
+	}
+	dpByID := make(map[string]DaypartView, len(dayparts))
+	for _, dp := range dayparts {
+		dpByID[dp.ID] = dp
+	}
+	if err := k.hydrateMenuItem(ctx, &item, dpByID, k.now()); err != nil {
+		return MenuItem{}, err
+	}
+	return item, nil
+}
+
+func (k *KitchenApp) hydrateMenuItem(ctx context.Context, item *MenuItem, dpByID map[string]DaypartView, now time.Time) error {
+	item.PriceDisplay = formatMoneyMinor(item.PriceCents, item.Currency)
+
+	dp, ok := dpByID[item.DaypartID]
+	if ok {
+		item.DaypartName = dp.Name
+		activeNow, err := dp.ToDispatch().IsActiveAt(now)
+		if err == nil {
+			item.AvailableNow = activeNow
+		}
+		if !item.AvailableNow {
+			item.NextAvailableLabel = nextAvailableLabel(dp.ToDispatch(), now)
+		}
+	}
+
+	gRows, err := k.db.QueryContext(ctx, `
+SELECT id, name, min_select, max_select
+FROM fd_modifier_groups
+WHERE menu_item_id = ?
+ORDER BY sort_order ASC, created_at ASC`, item.ID)
+	if err != nil {
+		return fmt.Errorf("loading modifier groups for %s: %w", item.ID, err)
+	}
+	groups := []MenuModifierGroup{}
+	for gRows.Next() {
+		var g MenuModifierGroup
+		if scanErr := gRows.Scan(&g.ID, &g.Name, &g.MinSelect, &g.MaxSelect); scanErr != nil {
+			_ = gRows.Close()
+			return scanErr
+		}
+		groups = append(groups, g)
+	}
+	if err := gRows.Close(); err != nil {
+		return err
+	}
+	if err := gRows.Err(); err != nil {
+		return err
+	}
+
+	for i := range groups {
+		oRows, err := k.db.QueryContext(ctx, `
+SELECT id, group_id, name, price_delta_cents, currency, available
+FROM fd_modifier_options
+WHERE group_id = ?
+ORDER BY sort_order ASC, created_at ASC`, groups[i].ID)
+		if err != nil {
+			return fmt.Errorf("loading modifier options for group %s: %w", groups[i].ID, err)
+		}
+		opts := []MenuModifierOption{}
+		for oRows.Next() {
+			var o MenuModifierOption
+			if scanErr := oRows.Scan(&o.ID, &o.GroupID, &o.Name, &o.PriceDeltaCents, &o.Currency, &o.Available); scanErr != nil {
+				_ = oRows.Close()
+				return scanErr
+			}
+			o.PriceDeltaDisplay = formatMoneyMinor(o.PriceDeltaCents, o.Currency)
+			opts = append(opts, o)
+		}
+		if err := oRows.Close(); err != nil {
+			return err
+		}
+		if err := oRows.Err(); err != nil {
+			return err
+		}
+		groups[i].Options = opts
+	}
+
+	item.ModifierGroups = groups
+	return nil
+}
+
+func toDispatchModifierGroups(groups []MenuModifierGroup) ([]dispatch.ModifierGroup, error) {
+	out := make([]dispatch.ModifierGroup, len(groups))
+	for i, g := range groups {
+		opts := make([]dispatch.ModifierOption, len(g.Options))
+		for j, o := range g.Options {
+			delta, err := money.NewFromCode(o.PriceDeltaCents, o.Currency)
+			if err != nil {
+				return nil, err
+			}
+			opts[j] = dispatch.ModifierOption{
+				ID:         o.ID,
+				Name:       o.Name,
+				PriceDelta: delta,
+				Available:  o.Available,
+			}
+		}
+		out[i] = dispatch.ModifierGroup{
+			ID:        g.ID,
+			Name:      g.Name,
+			MinSelect: g.MinSelect,
+			MaxSelect: g.MaxSelect,
+			Options:   opts,
+		}
+	}
+	return out, nil
+}
+
+// ListDeliveryZones returns all active delivery zones ordered by priority.
+func (k *KitchenApp) ListDeliveryZones(ctx context.Context) ([]DeliveryZoneView, error) {
+	rows, err := k.db.QueryContext(ctx, `
+SELECT id, slug, name, priority, center_lat, center_lng, radius_meters, polygon_json,
+	delivery_fee_cents, min_order_cents, currency, extra_eta_minutes, active, created_at, updated_at
+FROM fd_delivery_zones
+WHERE active = ?
+ORDER BY priority ASC, name ASC`, true)
+	if err != nil {
+		return nil, fmt.Errorf("listing delivery zones: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	zones := []DeliveryZoneView{}
+	for rows.Next() {
+		z, scanErr := scanDeliveryZone(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		zones = append(zones, z)
+	}
+	return zones, rows.Err()
+}
+
+// MatchDeliveryZone evaluates dest against active delivery zones ordered by priority.
+func (k *KitchenApp) MatchDeliveryZone(ctx context.Context, dest dispatch.Point) (DeliveryZoneView, error) {
+	if err := dest.Validate(); err != nil {
+		return DeliveryZoneView{}, api.UnprocessableEntity("invalid delivery coordinates", map[string][]string{
+			"location": {err.Error()},
+		})
+	}
+	zoneViews, err := k.ListDeliveryZones(ctx)
+	if err != nil {
+		return DeliveryZoneView{}, err
+	}
+	dispatchZones := make([]dispatch.DeliveryZone, 0, len(zoneViews))
+	byID := make(map[string]DeliveryZoneView, len(zoneViews))
+	for _, zv := range zoneViews {
+		dz, convErr := zv.ToDispatch()
+		if convErr != nil {
+			return DeliveryZoneView{}, convErr
+		}
+		dispatchZones = append(dispatchZones, dz)
+		byID[zv.ID] = zv
+	}
+
+	matched, err := dispatch.MatchZone(dest, dispatchZones)
+	if err != nil {
+		if errors.Is(err, dispatch.ErrOutsideDeliveryZone) {
+			return DeliveryZoneView{}, api.UnprocessableEntity("destination is outside our delivery zones", map[string][]string{
+				"location": {"address is outside our local delivery coverage area"},
+			})
+		}
+		if errors.Is(err, dispatch.ErrInvalidCoordinate) {
+			return DeliveryZoneView{}, api.UnprocessableEntity("invalid delivery coordinates", map[string][]string{
+				"location": {err.Error()},
+			})
+		}
+		return DeliveryZoneView{}, err
+	}
+	return byID[matched.ID], nil
+}
+
+// CheckDeliveryZone validates coordinates against configured delivery zones and
+// quotes the current delivery ETA under live kitchen load.
+func (k *KitchenApp) CheckDeliveryZone(ctx context.Context, dest dispatch.Point) (ZoneCheckResult, error) {
+	zone, err := k.MatchDeliveryZone(ctx, dest)
+	if err != nil {
+		return ZoneCheckResult{}, err
+	}
+	settings, err := k.GetKitchenSettings(ctx)
+	if err != nil {
+		return ZoneCheckResult{}, err
+	}
+	if settings.ManualPaused {
+		return ZoneCheckResult{}, api.NewProblem(http.StatusServiceUnavailable, "kitchen is currently paused and not accepting new orders")
+	}
+	eta, err := dispatch.QuoteETA(dispatch.ModeDelivery, settings.ActiveTickets, zone.ExtraETAMinutes, settings.ThrottlePolicy())
+	if err != nil {
+		if errors.Is(err, dispatch.ErrKitchenPaused) {
+			return ZoneCheckResult{}, api.NewProblem(http.StatusServiceUnavailable, "kitchen is currently paused due to high order volume")
+		}
+		return ZoneCheckResult{}, err
+	}
+	return ZoneCheckResult{
+		Deliverable: true,
+		Zone:        zone,
+		ETA:         eta,
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Kitchen Settings & Load Throttling
+// -----------------------------------------------------------------------------
+
+// GetKitchenSettings returns current operational throttle parameters and live
+// active kitchen ticket count.
+func (k *KitchenApp) GetKitchenSettings(ctx context.Context) (KitchenSettings, error) {
+	var (
+		s          KitchenSettings
+		updatedStr string
+	)
+	err := k.db.QueryRowContext(ctx, `
+SELECT manual_paused, base_prep_minutes, active_threshold, step_tickets,
+	penalty_minutes, max_prep_minutes, pause_at_active_tickets, pacing_capacity, updated_at
+FROM fd_kitchen_settings WHERE id = ?`, kitchenSettingsID).Scan(
+		&s.ManualPaused, &s.BasePrepMinutes, &s.ActiveThreshold, &s.StepTickets,
+		&s.PenaltyMinutes, &s.MaxPrepMinutes, &s.PauseAtActiveTickets, &s.PacingCapacity, &updatedStr,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		s = defaultKitchenSettings(k.now())
+	} else if err != nil {
+		return KitchenSettings{}, fmt.Errorf("loading kitchen settings: %w", err)
+	} else {
+		s.UpdatedAt, _ = time.Parse(fdTimeFormat, updatedStr)
+	}
+
+	activeCount, err := k.countActiveKitchenTickets(ctx)
+	if err != nil {
+		return KitchenSettings{}, err
+	}
+	s.ActiveTickets = activeCount
+	return s, nil
+}
+
+func defaultKitchenSettings(now time.Time) KitchenSettings {
+	return KitchenSettings{
+		ManualPaused:         false,
+		BasePrepMinutes:      15,
+		ActiveThreshold:      4,
+		StepTickets:          2,
+		PenaltyMinutes:       5,
+		MaxPrepMinutes:       45,
+		PauseAtActiveTickets: 20,
+		PacingCapacity:       defaultPacingCap,
+		UpdatedAt:            now,
+	}
+}
+
+func (k *KitchenApp) countActiveKitchenTickets(ctx context.Context) (int, error) {
+	var count int
+	err := k.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM fd_orders
+WHERE payment_status = 'paid' AND status IN ('received', 'prepping', 'ready')`).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("counting active kitchen tickets: %w", err)
+	}
+	return count, nil
+}
+
+// UpdateThrottle updates live kitchen throttle policy or manual pause toggle
+// and broadcasts a kitchen.throttle.updated event to kds:tickets on commit.
+func (k *KitchenApp) UpdateThrottle(ctx context.Context, in UpdateThrottleInput) (KitchenSettings, error) {
+	var updated KitchenSettings
+	err := k.db.Atomic(ctx, func(txCtx context.Context) error {
+		cur, loadErr := k.GetKitchenSettings(txCtx)
+		if loadErr != nil {
+			return loadErr
+		}
+		if in.ManualPaused != nil {
+			cur.ManualPaused = *in.ManualPaused
+		}
+		if in.BasePrepMinutes != nil {
+			cur.BasePrepMinutes = *in.BasePrepMinutes
+		}
+		if in.ActiveThreshold != nil {
+			cur.ActiveThreshold = *in.ActiveThreshold
+		}
+		if in.StepTickets != nil {
+			cur.StepTickets = *in.StepTickets
+		}
+		if in.PenaltyMinutes != nil {
+			cur.PenaltyMinutes = *in.PenaltyMinutes
+		}
+		if in.MaxPrepMinutes != nil {
+			cur.MaxPrepMinutes = *in.MaxPrepMinutes
+		}
+		if in.PauseAtActiveTickets != nil {
+			cur.PauseAtActiveTickets = *in.PauseAtActiveTickets
+		}
+		if in.PacingCapacity != nil {
+			if *in.PacingCapacity <= 0 {
+				return api.UnprocessableEntity("invalid pacing_capacity", map[string][]string{
+					"pacing_capacity": {"pacing_capacity must be positive"},
+				})
+			}
+			cur.PacingCapacity = *in.PacingCapacity
+		}
+
+		if err := cur.ThrottlePolicy().Validate(); err != nil {
+			return api.UnprocessableEntity("invalid throttle policy", map[string][]string{
+				"throttle": {err.Error()},
+			})
+		}
+
+		now := k.now()
+		nowStr := now.Format(fdTimeFormat)
+		cur.UpdatedAt = now
+
+		var exists int
+		qErr := k.db.QueryRowContext(txCtx, `SELECT 1 FROM fd_kitchen_settings WHERE id = ?`, kitchenSettingsID).Scan(&exists)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			if _, execErr := k.db.ExecContext(txCtx, `
+INSERT INTO fd_kitchen_settings (
+	id, manual_paused, base_prep_minutes, active_threshold, step_tickets,
+	penalty_minutes, max_prep_minutes, pause_at_active_tickets, pacing_capacity, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				kitchenSettingsID, cur.ManualPaused, cur.BasePrepMinutes, cur.ActiveThreshold,
+				cur.StepTickets, cur.PenaltyMinutes, cur.MaxPrepMinutes, cur.PauseAtActiveTickets,
+				cur.PacingCapacity, nowStr,
+			); execErr != nil {
+				return fmt.Errorf("inserting kitchen settings: %w", execErr)
+			}
+		} else if qErr != nil {
+			return qErr
+		} else {
+			if _, execErr := k.db.ExecContext(txCtx, `
+UPDATE fd_kitchen_settings
+SET manual_paused = ?, base_prep_minutes = ?, active_threshold = ?, step_tickets = ?,
+	penalty_minutes = ?, max_prep_minutes = ?, pause_at_active_tickets = ?, pacing_capacity = ?, updated_at = ?
+WHERE id = ?`,
+				cur.ManualPaused, cur.BasePrepMinutes, cur.ActiveThreshold, cur.StepTickets,
+				cur.PenaltyMinutes, cur.MaxPrepMinutes, cur.PauseAtActiveTickets, cur.PacingCapacity,
+				nowStr, kitchenSettingsID,
+			); execErr != nil {
+				return fmt.Errorf("updating kitchen settings: %w", execErr)
+			}
+		}
+
+		updated = cur
+		return db.OnCommit(txCtx, func(commitCtx context.Context) error {
+			if k.hub != nil {
+				_, _, _ = k.hub.Publish(commitCtx, kdsTicketsTopic, "kitchen.throttle.updated", updated)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return KitchenSettings{}, err
+	}
+	return updated, nil
+}
+
+// -----------------------------------------------------------------------------
+// Guest Cart Signing, Merge & Server-Authoritative Pricing
+// -----------------------------------------------------------------------------
+
+// MintGuestCartToken creates a cryptographically signed guest cart token and its SHA-256 hash.
+func (k *KitchenApp) MintGuestCartToken() (signedToken string, tokenHash string, err error) {
+	raw := make([]byte, 24)
+	if _, err := rand.Read(raw); err != nil {
+		return "", "", fmt.Errorf("generating guest cart token: %w", err)
+	}
+	plain := hex.EncodeToString(raw)
+	signed := k.cartSigner.Sign(plain)
+	return signed, hashGuestToken(plain), nil
+}
+
+// VerifyGuestCartToken validates a signed guest cart token and returns its SHA-256 lookup hash.
+func (k *KitchenApp) VerifyGuestCartToken(signedToken string) (string, bool) {
+	signedToken = strings.TrimSpace(signedToken)
+	if signedToken == "" {
+		return "", false
+	}
+	plain, err := k.cartSigner.Unsign(signedToken)
+	if err != nil || plain == "" {
+		return "", false
+	}
+	return hashGuestToken(plain), true
+}
+
+func hashGuestToken(plain string) string {
+	sum := sha256.Sum256([]byte(plain))
+	return hex.EncodeToString(sum[:])
+}
+
+type cartActor struct {
+	ownerID        string
+	guestTokenHash string
+	signedGuestTok string
+}
+
+type cartRecord struct {
+	ID              string
+	OwnerID         string
+	OrderMode       dispatch.OrderMode
+	DeliveryAddress DeliveryAddress
+	DeliveryPoint   *dispatch.Point
+	TipBps          int64
+	FixedTipCents   *int64
+}
+
+// GetCartView loads (or lazily creates) the diner's cart and computes live
+// server-authoritative pricing, modifier breakdowns, delivery zone fees, and ETA.
+func (k *KitchenApp) GetCartView(ctx context.Context, actor cartActor) (CartView, error) {
+	if actor.ownerID != "" && actor.guestTokenHash != "" {
+		if err := k.MergeGuestCart(ctx, actor.ownerID, actor.guestTokenHash); err != nil {
+			return CartView{}, err
+		}
+	}
+	cart, err := k.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CartView{}, err
+	}
+	view, err := k.buildCartView(ctx, cart)
+	if err != nil {
+		return CartView{}, err
+	}
+	if actor.ownerID == "" {
+		view.GuestToken = actor.signedGuestTok
+	}
+	return view, nil
+}
+
+// AddCartItem validates daypart availability and modifier group selections via
+// commerce/dispatch.PriceLineItem before adding an item to the diner's cart.
+func (k *KitchenApp) AddCartItem(
+	ctx context.Context,
+	actor cartActor,
+	menuItemID string,
+	quantity int64,
+	selectedOptionIDs []string,
+) (CartView, error) {
+	if quantity <= 0 || quantity > maxCartItemQty {
+		return CartView{}, api.UnprocessableEntity("invalid quantity", map[string][]string{
+			"quantity": {fmt.Sprintf("quantity must be between 1 and %d", maxCartItemQty)},
+		})
+	}
+	if actor.ownerID != "" && actor.guestTokenHash != "" {
+		if err := k.MergeGuestCart(ctx, actor.ownerID, actor.guestTokenHash); err != nil {
+			return CartView{}, err
+		}
+	}
+
+	item, err := k.GetMenuItem(ctx, menuItemID)
+	if err != nil {
+		return CartView{}, err
+	}
+	if !item.AvailableNow {
+		msg := "menu item is not available during the current daypart"
+		if item.NextAvailableLabel != "" {
+			msg = fmt.Sprintf("%s (%s)", msg, item.NextAvailableLabel)
+		}
+		return CartView{}, api.UnprocessableEntity(msg, map[string][]string{
+			"menu_item_id": {msg},
+		})
+	}
+
+	priced, err := priceMenuItemSelection(item, quantity, selectedOptionIDs)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	canonicalIDs := make([]string, len(priced.Selected))
+	for i, sel := range priced.Selected {
+		canonicalIDs[i] = sel.OptionID
+	}
+	sig := strings.Join(canonicalIDs, ",")
+	selJSON, err := json.Marshal(canonicalIDs)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	cart, err := k.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	err = k.db.Atomic(ctx, func(txCtx context.Context) error {
+		nowStr := k.now().Format(fdTimeFormat)
+		var existingID string
+		var existingQty int64
+		qErr := k.db.QueryRowContext(txCtx, `
+SELECT id, quantity FROM fd_cart_items
+WHERE cart_id = ? AND menu_item_id = ? AND selection_signature = ?`,
+			cart.ID, item.ID, sig,
+		).Scan(&existingID, &existingQty)
+
+		newQty := quantity
+		if qErr == nil {
+			newQty = existingQty + quantity
+		} else if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+		if newQty > maxCartItemQty {
+			return api.UnprocessableEntity("quantity exceeds maximum per line item", map[string][]string{
+				"quantity": {fmt.Sprintf("maximum quantity per item is %d", maxCartItemQty)},
+			})
+		}
+
+		if existingID != "" {
+			_, execErr := k.db.ExecContext(txCtx, `
+UPDATE fd_cart_items SET quantity = ?, updated_at = ? WHERE id = ?`,
+				newQty, nowStr, existingID,
+			)
+			return execErr
+		}
+		_, execErr := k.db.ExecContext(txCtx, `
+INSERT INTO fd_cart_items (id, cart_id, menu_item_id, quantity, selected_options_json, selection_signature, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			"ci_"+uuid.NewString(), cart.ID, item.ID, newQty, string(selJSON), sig, nowStr, nowStr,
+		)
+		return execErr
+	})
+	if err != nil {
+		return CartView{}, err
+	}
+
+	view, err := k.buildCartView(ctx, cart)
+	if err != nil {
+		return CartView{}, err
+	}
+	if actor.ownerID == "" {
+		view.GuestToken = actor.signedGuestTok
+	}
+	return view, nil
+}
+
+// UpdateCartMode updates fulfillment mode (delivery/pickup/dine_in), delivery
+// coordinates/address (validating zone coverage for delivery), and tip selection.
+func (k *KitchenApp) UpdateCartMode(ctx context.Context, actor cartActor, in UpdateCartModeInput) (CartView, error) {
+	mode := dispatch.OrderMode(strings.TrimSpace(in.OrderMode))
+	if !mode.IsValid() {
+		return CartView{}, api.UnprocessableEntity("invalid order_mode", map[string][]string{
+			"order_mode": {"order_mode must be delivery, pickup, or dine_in"},
+		})
+	}
+	if actor.ownerID != "" && actor.guestTokenHash != "" {
+		if err := k.MergeGuestCart(ctx, actor.ownerID, actor.guestTokenHash); err != nil {
+			return CartView{}, err
+		}
+	}
+
+	cart, err := k.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	cart.OrderMode = mode
+	if in.DeliveryAddress != nil {
+		cart.DeliveryAddress = *in.DeliveryAddress
+	}
+	if in.Lat != nil || in.Lng != nil {
+		if in.Lat == nil || in.Lng == nil {
+			return CartView{}, api.UnprocessableEntity("both lat and lng are required together", map[string][]string{
+				"location": {"both lat and lng must be provided"},
+			})
+		}
+		pt := dispatch.Point{Lat: *in.Lat, Lng: *in.Lng}
+		if err := pt.Validate(); err != nil {
+			return CartView{}, api.UnprocessableEntity("invalid coordinates", map[string][]string{
+				"location": {err.Error()},
+			})
+		}
+		cart.DeliveryPoint = &pt
+	}
+
+	if mode == dispatch.ModeDelivery && cart.DeliveryPoint != nil {
+		if _, err := k.MatchDeliveryZone(ctx, *cart.DeliveryPoint); err != nil {
+			return CartView{}, err
+		}
+	}
+
+	if in.TipBps != nil && in.FixedTipCents != nil && *in.TipBps > 0 {
+		return CartView{}, api.UnprocessableEntity("invalid tip", map[string][]string{
+			"tip": {"cannot specify both tip_bps and fixed_tip_cents"},
+		})
+	}
+	if in.TipBps != nil {
+		if *in.TipBps < 0 {
+			return CartView{}, api.UnprocessableEntity("invalid tip_bps", map[string][]string{
+				"tip_bps": {"tip percentage cannot be negative"},
+			})
+		}
+		cart.TipBps = *in.TipBps
+		cart.FixedTipCents = nil
+	}
+	if in.FixedTipCents != nil {
+		if *in.FixedTipCents < 0 {
+			return CartView{}, api.UnprocessableEntity("invalid fixed_tip_cents", map[string][]string{
+				"fixed_tip_cents": {"fixed tip cannot be negative"},
+			})
+		}
+		v := *in.FixedTipCents
+		cart.FixedTipCents = &v
+		cart.TipBps = 0
+	}
+
+	addrJSON, err := json.Marshal(cart.DeliveryAddress)
+	if err != nil {
+		return CartView{}, err
+	}
+	var latArg, lngArg, fixedTipArg any
+	if cart.DeliveryPoint != nil {
+		latArg = cart.DeliveryPoint.Lat
+		lngArg = cart.DeliveryPoint.Lng
+	}
+	if cart.FixedTipCents != nil {
+		fixedTipArg = *cart.FixedTipCents
+	}
+
+	if _, err := k.db.ExecContext(ctx, `
+UPDATE fd_carts
+SET order_mode = ?, delivery_address_json = ?, delivery_lat = ?, delivery_lng = ?,
+	tip_bps = ?, fixed_tip_cents = ?, updated_at = ?
+WHERE id = ?`,
+		string(cart.OrderMode), string(addrJSON), latArg, lngArg,
+		cart.TipBps, fixedTipArg, k.now().Format(fdTimeFormat), cart.ID,
+	); err != nil {
+		return CartView{}, fmt.Errorf("updating cart mode: %w", err)
+	}
+
+	view, err := k.buildCartView(ctx, cart)
+	if err != nil {
+		return CartView{}, err
+	}
+	if actor.ownerID == "" {
+		view.GuestToken = actor.signedGuestTok
+	}
+	return view, nil
+}
+
+// RemoveCartItem removes a line item from the diner's cart.
+func (k *KitchenApp) RemoveCartItem(ctx context.Context, actor cartActor, itemID string) (CartView, error) {
+	if actor.ownerID != "" && actor.guestTokenHash != "" {
+		if err := k.MergeGuestCart(ctx, actor.ownerID, actor.guestTokenHash); err != nil {
+			return CartView{}, err
+		}
+	}
+	cart, err := k.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CartView{}, err
+	}
+	res, err := k.db.ExecContext(ctx, `DELETE FROM fd_cart_items WHERE id = ? AND cart_id = ?`, strings.TrimSpace(itemID), cart.ID)
+	if err != nil {
+		return CartView{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return CartView{}, err
+	}
+	if affected == 0 {
+		return CartView{}, api.NotFound("cart item not found")
+	}
+
+	view, err := k.buildCartView(ctx, cart)
+	if err != nil {
+		return CartView{}, err
+	}
+	if actor.ownerID == "" {
+		view.GuestToken = actor.signedGuestTok
+	}
+	return view, nil
+}
+
+// MergeGuestCart merges any items from guestTokenHash's cart into ownerID's cart.
+func (k *KitchenApp) MergeGuestCart(ctx context.Context, ownerID, guestTokenHash string) error {
+	if ownerID == "" || guestTokenHash == "" {
+		return nil
+	}
+	return k.db.Atomic(ctx, func(txCtx context.Context) error {
+		var guestCartID string
+		err := k.db.QueryRowContext(txCtx, `SELECT id FROM fd_carts WHERE guest_token_hash = ?`, guestTokenHash).Scan(&guestCartID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		nowStr := k.now().Format(fdTimeFormat)
+		var ownerCartID string
+		err = k.db.QueryRowContext(txCtx, `SELECT id FROM fd_carts WHERE owner_id = ?`, ownerID).Scan(&ownerCartID)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Adopt the guest cart directly for the authenticated user.
+			_, execErr := k.db.ExecContext(txCtx, `
+UPDATE fd_carts SET owner_id = ?, guest_token_hash = NULL, updated_at = ? WHERE id = ?`,
+				ownerID, nowStr, guestCartID,
+			)
+			return execErr
+		}
+		if err != nil {
+			return err
+		}
+		if ownerCartID == guestCartID {
+			return nil
+		}
+
+		type rawCartItem struct {
+			id      string
+			itemID  string
+			qty     int64
+			optJSON string
+			sig     string
+		}
+		rows, err := k.db.QueryContext(txCtx, `
+SELECT id, menu_item_id, quantity, selected_options_json, selection_signature
+FROM fd_cart_items WHERE cart_id = ?`, guestCartID)
+		if err != nil {
+			return err
+		}
+		var guestItems []rawCartItem
+		for rows.Next() {
+			var rci rawCartItem
+			if scanErr := rows.Scan(&rci.id, &rci.itemID, &rci.qty, &rci.optJSON, &rci.sig); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			guestItems = append(guestItems, rci)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		for _, gi := range guestItems {
+			var existingID string
+			var existingQty int64
+			qErr := k.db.QueryRowContext(txCtx, `
+SELECT id, quantity FROM fd_cart_items
+WHERE cart_id = ? AND menu_item_id = ? AND selection_signature = ?`,
+				ownerCartID, gi.itemID, gi.sig,
+			).Scan(&existingID, &existingQty)
+			if qErr == nil {
+				merged := min(existingQty+gi.qty, maxCartItemQty)
+				if _, execErr := k.db.ExecContext(txCtx, `
+UPDATE fd_cart_items SET quantity = ?, updated_at = ? WHERE id = ?`,
+					merged, nowStr, existingID,
+				); execErr != nil {
+					return execErr
+				}
+			} else if errors.Is(qErr, sql.ErrNoRows) {
+				if _, execErr := k.db.ExecContext(txCtx, `
+INSERT INTO fd_cart_items (id, cart_id, menu_item_id, quantity, selected_options_json, selection_signature, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+					"ci_"+uuid.NewString(), ownerCartID, gi.itemID, gi.qty, gi.optJSON, gi.sig, nowStr, nowStr,
+				); execErr != nil {
+					return execErr
+				}
+			} else {
+				return qErr
+			}
+		}
+
+		_, err = k.db.ExecContext(txCtx, `DELETE FROM fd_carts WHERE id = ?`, guestCartID)
+		return err
+	})
+}
+
+func (k *KitchenApp) findOrCreateCart(ctx context.Context, ownerID, guestTokenHash string) (cartRecord, error) {
+	if ownerID != "" {
+		c, err := k.loadCartRow(ctx, `SELECT id, owner_id, order_mode, delivery_address_json, delivery_lat, delivery_lng, tip_bps, fixed_tip_cents FROM fd_carts WHERE owner_id = ?`, ownerID)
+		if err == nil {
+			return c, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return cartRecord{}, err
+		}
+		id := "cart_" + uuid.NewString()
+		nowStr := k.now().Format(fdTimeFormat)
+		if _, execErr := k.db.ExecContext(ctx, `
+INSERT INTO fd_carts (id, owner_id, guest_token_hash, order_mode, delivery_address_json, tip_bps, created_at, updated_at)
+VALUES (?, ?, NULL, ?, '{}', ?, ?, ?)`,
+			id, ownerID, string(dispatch.ModePickup), defaultTipBps, nowStr, nowStr,
+		); execErr != nil {
+			// Handle concurrent lazy creation race cleanly.
+			if retry, rErr := k.loadCartRow(ctx, `SELECT id, owner_id, order_mode, delivery_address_json, delivery_lat, delivery_lng, tip_bps, fixed_tip_cents FROM fd_carts WHERE owner_id = ?`, ownerID); rErr == nil {
+				return retry, nil
+			}
+			return cartRecord{}, execErr
+		}
+		return cartRecord{ID: id, OwnerID: ownerID, OrderMode: dispatch.ModePickup, TipBps: defaultTipBps}, nil
+	}
+
+	if guestTokenHash == "" {
+		return cartRecord{}, api.BadRequest("cart session token is required")
+	}
+	c, err := k.loadCartRow(ctx, `SELECT id, owner_id, order_mode, delivery_address_json, delivery_lat, delivery_lng, tip_bps, fixed_tip_cents FROM fd_carts WHERE guest_token_hash = ?`, guestTokenHash)
+	if err == nil {
+		return c, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return cartRecord{}, err
+	}
+	id := "cart_" + uuid.NewString()
+	nowStr := k.now().Format(fdTimeFormat)
+	if _, execErr := k.db.ExecContext(ctx, `
+INSERT INTO fd_carts (id, owner_id, guest_token_hash, order_mode, delivery_address_json, tip_bps, created_at, updated_at)
+VALUES (?, NULL, ?, ?, '{}', ?, ?, ?)`,
+		id, guestTokenHash, string(dispatch.ModePickup), defaultTipBps, nowStr, nowStr,
+	); execErr != nil {
+		if retry, rErr := k.loadCartRow(ctx, `SELECT id, owner_id, order_mode, delivery_address_json, delivery_lat, delivery_lng, tip_bps, fixed_tip_cents FROM fd_carts WHERE guest_token_hash = ?`, guestTokenHash); rErr == nil {
+			return retry, nil
+		}
+		return cartRecord{}, execErr
+	}
+	return cartRecord{ID: id, OrderMode: dispatch.ModePickup, TipBps: defaultTipBps}, nil
+}
+
+func (k *KitchenApp) loadCartRow(ctx context.Context, query string, arg any) (cartRecord, error) {
+	var (
+		c        cartRecord
+		owner    sql.NullString
+		modeStr  string
+		addrJSON string
+		lat      sql.NullFloat64
+		lng      sql.NullFloat64
+		fixedTip sql.NullInt64
+	)
+	err := k.db.QueryRowContext(ctx, query, arg).Scan(
+		&c.ID, &owner, &modeStr, &addrJSON, &lat, &lng, &c.TipBps, &fixedTip,
+	)
+	if err != nil {
+		return cartRecord{}, err
+	}
+	if owner.Valid {
+		c.OwnerID = owner.String
+	}
+	c.OrderMode = dispatch.OrderMode(modeStr)
+	if !c.OrderMode.IsValid() {
+		c.OrderMode = dispatch.ModePickup
+	}
+	_ = json.Unmarshal([]byte(addrJSON), &c.DeliveryAddress)
+	if lat.Valid && lng.Valid {
+		c.DeliveryPoint = &dispatch.Point{Lat: lat.Float64, Lng: lng.Float64}
+	}
+	if fixedTip.Valid {
+		v := fixedTip.Int64
+		c.FixedTipCents = &v
+	}
+	return c, nil
+}
+
+func (k *KitchenApp) buildCartView(ctx context.Context, cart cartRecord) (CartView, error) {
+	rows, err := k.db.QueryContext(ctx, `
+SELECT id, menu_item_id, quantity, selected_options_json
+FROM fd_cart_items WHERE cart_id = ? ORDER BY created_at ASC`, cart.ID)
+	if err != nil {
+		return CartView{}, err
+	}
+	type rawRow struct {
+		id         string
+		menuItemID string
+		qty        int64
+		optJSON    string
+	}
+	var rawRows []rawRow
+	for rows.Next() {
+		var r rawRow
+		if scanErr := rows.Scan(&r.id, &r.menuItemID, &r.qty, &r.optJSON); scanErr != nil {
+			_ = rows.Close()
+			return CartView{}, scanErr
+		}
+		rawRows = append(rawRows, r)
+	}
+	if err := rows.Close(); err != nil {
+		return CartView{}, err
+	}
+
+	cur, err := money.ParseCurrency(defaultCurrency)
+	if err != nil {
+		return CartView{}, err
+	}
+	subtotal, _ := money.Zero(cur)
+
+	items := make([]CartItemView, 0, len(rawRows))
+	var itemCount int64
+	for _, r := range rawRows {
+		menuItem, mErr := k.GetMenuItem(ctx, r.menuItemID)
+		if mErr != nil {
+			return CartView{}, mErr
+		}
+		var optIDs []string
+		_ = json.Unmarshal([]byte(r.optJSON), &optIDs)
+
+		priced, pErr := priceMenuItemSelection(menuItem, r.qty, optIDs)
+		if pErr != nil {
+			return CartView{}, pErr
+		}
+		subtotal, err = subtotal.Add(priced.LineTotal)
+		if err != nil {
+			return CartView{}, err
+		}
+		itemCount += r.qty
+		items = append(items, CartItemView{
+			ID:                r.id,
+			MenuItemID:        menuItem.ID,
+			MenuItemSlug:      menuItem.Slug,
+			Title:             menuItem.Title,
+			Quantity:          r.qty,
+			BasePriceCents:    priced.BasePrice.Amount,
+			ModifiersCents:    priced.ModifiersTotal.Amount,
+			UnitPriceCents:    priced.UnitTotal.Amount,
+			UnitPriceDisplay:  priced.UnitTotal.Format(),
+			LineTotalCents:    priced.LineTotal.Amount,
+			LineTotalDisplay:  priced.LineTotal.Format(),
+			SelectedOptionIDs: optIDs,
+			SelectedModifiers: priced.Selected,
+			AvailableNow:      menuItem.AvailableNow,
+		})
+	}
+
+	var (
+		matchedZone   *DeliveryZoneView
+		deliveryFee, _ = money.Zero(cur)
+		minOrderCents int64
+		zoneExtraMin  int
+	)
+	if cart.OrderMode == dispatch.ModeDelivery && cart.DeliveryPoint != nil {
+		if zv, zErr := k.MatchDeliveryZone(ctx, *cart.DeliveryPoint); zErr == nil {
+			matchedZone = &zv
+			zoneExtraMin = zv.ExtraETAMinutes
+			minOrderCents = zv.MinOrderCents
+			if len(items) > 0 {
+				if df, err := money.NewFromCode(zv.DeliveryFeeCents, zv.Currency); err == nil {
+					deliveryFee = df
+				}
+			}
+		}
+	}
+
+	meetsMinOrder := cart.OrderMode != dispatch.ModeDelivery || subtotal.Amount >= minOrderCents
+
+	taxMoney, err := subtotal.ApplyBasisPoints(k.taxBps)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	var fixedTipPtr *money.Money
+	if cart.FixedTipCents != nil {
+		ft, err := money.New( *cart.FixedTipCents, cur)
+		if err != nil {
+			return CartView{}, err
+		}
+		fixedTipPtr = &ft
+	}
+	tipMoney, err := dispatch.ComputeTip(subtotal, cart.TipBps, fixedTipPtr)
+	if err != nil {
+		return CartView{}, api.UnprocessableEntity("invalid tip configuration", map[string][]string{
+			"tip": {err.Error()},
+		})
+	}
+
+	totalMoney, err := subtotal.Add(deliveryFee)
+	if err != nil {
+		return CartView{}, err
+	}
+	totalMoney, err = totalMoney.Add(taxMoney)
+	if err != nil {
+		return CartView{}, err
+	}
+	totalMoney, err = totalMoney.Add(tipMoney)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	settings, err := k.GetKitchenSettings(ctx)
+	if err != nil {
+		return CartView{}, err
+	}
+
+	var etaPtr *dispatch.ETAQuote
+	kitchenPaused := settings.ManualPaused
+	if !kitchenPaused {
+		q, qErr := dispatch.QuoteETA(cart.OrderMode, settings.ActiveTickets, zoneExtraMin, settings.ThrottlePolicy())
+		if errors.Is(qErr, dispatch.ErrKitchenPaused) {
+			kitchenPaused = true
+		} else if qErr == nil {
+			etaPtr = &q
+		}
+	}
+
+	minOrderDisplay := ""
+	if minOrderCents > 0 {
+		minOrderDisplay = formatMoneyMinor(minOrderCents, cur.Code)
+	}
+
+	return CartView{
+		ID:              cart.ID,
+		OrderMode:       cart.OrderMode,
+		DeliveryAddress: cart.DeliveryAddress,
+		DeliveryPoint:   cart.DeliveryPoint,
+		MatchedZone:     matchedZone,
+		TipBps:          cart.TipBps,
+		FixedTipCents:   cart.FixedTipCents,
+		ItemCount:       itemCount,
+		Items:           items,
+		Pricing: CartPricing{
+			Currency:           cur.Code,
+			SubtotalCents:      subtotal.Amount,
+			SubtotalDisplay:    subtotal.Format(),
+			DeliveryFeeCents:   deliveryFee.Amount,
+			DeliveryFeeDisplay: deliveryFee.Format(),
+			MinOrderCents:      minOrderCents,
+			MinOrderDisplay:    minOrderDisplay,
+			MeetsMinOrder:      meetsMinOrder,
+			TaxCents:           taxMoney.Amount,
+			TaxDisplay:         taxMoney.Format(),
+			TipCents:           tipMoney.Amount,
+			TipDisplay:         tipMoney.Format(),
+			TotalCents:         totalMoney.Amount,
+			TotalDisplay:       totalMoney.Format(),
+		},
+		ETA:           etaPtr,
+		KitchenPaused: kitchenPaused,
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Transactional Checkout, Finalization & Webhooks
+// -----------------------------------------------------------------------------
+
+// Checkout validates kitchen availability, daypart windows, modifiers, delivery
+// zone & min-order rules, acquires an atomic pacing hold via commerce/holds,
+// creates an immutable order + KDS ticket, charges payment via DevGateway or
+// StripeGateway, clears the cart, enqueues confirmation email, and publishes
+// kds.ticket.created via db.OnCommit.
+func (k *KitchenApp) Checkout(ctx context.Context, actor cartActor, in CheckoutInput) (CheckoutResult, error) {
+	email := strings.TrimSpace(in.Email)
+	if email == "" || !strings.Contains(email, "@") {
+		return CheckoutResult{}, api.UnprocessableEntity("valid email is required", map[string][]string{
+			"email": {"please provide a valid email address"},
+		})
+	}
+	if actor.ownerID != "" && actor.guestTokenHash != "" {
+		if err := k.MergeGuestCart(ctx, actor.ownerID, actor.guestTokenHash); err != nil {
+			return CheckoutResult{}, err
+		}
+	}
+
+	// Apply any checkout-time mode/address/tip overrides onto the cart cleanly.
+	cart, err := k.findOrCreateCart(ctx, actor.ownerID, actor.guestTokenHash)
+	if err != nil {
+		return CheckoutResult{}, err
+	}
+	mode := cart.OrderMode
+	if strings.TrimSpace(in.OrderMode) != "" {
+		mode = dispatch.OrderMode(strings.TrimSpace(in.OrderMode))
+		if !mode.IsValid() {
+			return CheckoutResult{}, api.UnprocessableEntity("invalid order_mode", map[string][]string{
+				"order_mode": {"order_mode must be delivery, pickup, or dine_in"},
+			})
+		}
+	}
+	addr := cart.DeliveryAddress
+	if in.DeliveryAddress != nil {
+		addr = *in.DeliveryAddress
+	}
+	point := cart.DeliveryPoint
+	if in.Lat != nil || in.Lng != nil {
+		if in.Lat == nil || in.Lng == nil {
+			return CheckoutResult{}, api.UnprocessableEntity("both lat and lng are required", map[string][]string{
+				"location": {"both lat and lng must be provided"},
+			})
+		}
+		pt := dispatch.Point{Lat: *in.Lat, Lng: *in.Lng}
+		if err := pt.Validate(); err != nil {
+			return CheckoutResult{}, api.UnprocessableEntity("invalid coordinates", map[string][]string{
+				"location": {err.Error()},
+			})
+		}
+		point = &pt
+	}
+
+	tipBps := cart.TipBps
+	fixedTipCents := cart.FixedTipCents
+	if in.TipBps != nil && in.FixedTipCents != nil && *in.TipBps > 0 {
+		return CheckoutResult{}, api.UnprocessableEntity("invalid tip", map[string][]string{
+			"tip": {"cannot specify both tip_bps and fixed_tip_cents"},
+		})
+	}
+	if in.TipBps != nil {
+		tipBps = *in.TipBps
+		fixedTipCents = nil
+	}
+	if in.FixedTipCents != nil {
+		v := *in.FixedTipCents
+		fixedTipCents = &v
+		tipBps = 0
+	}
+
+	var order Order
+
+	err = k.db.Atomic(ctx, func(txCtx context.Context) error {
+		settings, sErr := k.GetKitchenSettings(txCtx)
+		if sErr != nil {
+			return sErr
+		}
+		if settings.ManualPaused {
+			return api.NewProblem(http.StatusServiceUnavailable, "kitchen is currently paused and not accepting new orders")
+		}
+
+		// Load cart items inside the transaction.
+		rows, qErr := k.db.QueryContext(txCtx, `
+SELECT id, menu_item_id, quantity, selected_options_json
+FROM fd_cart_items WHERE cart_id = ? ORDER BY created_at ASC`, cart.ID)
+		if qErr != nil {
+			return qErr
+		}
+		type rawItem struct {
+			id         string
+			menuItemID string
+			qty        int64
+			optJSON    string
+		}
+		var rawItems []rawItem
+		for rows.Next() {
+			var ri rawItem
+			if scanErr := rows.Scan(&ri.id, &ri.menuItemID, &ri.qty, &ri.optJSON); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			rawItems = append(rawItems, ri)
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return closeErr
+		}
+		if len(rawItems) == 0 {
+			return api.UnprocessableEntity("cart is empty", map[string][]string{
+				"cart": {"add at least one menu item before checking out"},
+			})
+		}
+
+		cur, err := money.ParseCurrency(defaultCurrency)
+		if err != nil {
+			return err
+		}
+		subtotal, _ := money.Zero(cur)
+		orderID := "ord_" + uuid.NewString()
+		orderNum := "ORD-" + strings.ToUpper(orderID[4:12])
+		orderItems := make([]OrderItem, 0, len(rawItems))
+
+		for _, ri := range rawItems {
+			menuItem, mErr := k.GetMenuItem(txCtx, ri.menuItemID)
+			if mErr != nil {
+				return mErr
+			}
+			if !menuItem.AvailableNow {
+				msg := fmt.Sprintf("%s is not available during the current daypart", menuItem.Title)
+				if menuItem.NextAvailableLabel != "" {
+					msg = fmt.Sprintf("%s (%s)", msg, menuItem.NextAvailableLabel)
+				}
+				return api.UnprocessableEntity(msg, map[string][]string{
+					"daypart": {msg},
+				})
+			}
+			var optIDs []string
+			_ = json.Unmarshal([]byte(ri.optJSON), &optIDs)
+
+			priced, pErr := priceMenuItemSelection(menuItem, ri.qty, optIDs)
+			if pErr != nil {
+				return pErr
+			}
+			subtotal, err = subtotal.Add(priced.LineTotal)
+			if err != nil {
+				return err
+			}
+			orderItems = append(orderItems, OrderItem{
+				ID:                "oi_" + uuid.NewString(),
+				OrderID:           orderID,
+				MenuItemID:        menuItem.ID,
+				TitleSnapshot:     menuItem.Title,
+				BasePriceCents:    priced.BasePrice.Amount,
+				ModifiersCents:    priced.ModifiersTotal.Amount,
+				UnitPriceCents:    priced.UnitTotal.Amount,
+				UnitPriceDisplay:  priced.UnitTotal.Format(),
+				Quantity:          ri.qty,
+				LineTotalCents:    priced.LineTotal.Amount,
+				LineTotalDisplay:  priced.LineTotal.Format(),
+				SelectedModifiers: priced.Selected,
+			})
+		}
+
+		deliveryFee, _ := money.Zero(cur)
+		var zoneID, zoneName string
+		zoneExtraMin := 0
+
+		if mode == dispatch.ModeDelivery {
+			if point == nil {
+				return api.UnprocessableEntity("delivery coordinates are required for delivery orders", map[string][]string{
+					"location": {"lat and lng are required for delivery mode"},
+				})
+			}
+			zv, zErr := k.MatchDeliveryZone(txCtx, *point)
+			if zErr != nil {
+				return zErr
+			}
+			if subtotal.Amount < zv.MinOrderCents {
+				return api.UnprocessableEntity(
+					fmt.Sprintf("delivery orders in %s require a minimum subtotal of %s", zv.Name, zv.MinOrderDisplay),
+					map[string][]string{
+						"min_order": {fmt.Sprintf("minimum order for %s is %s", zv.Name, zv.MinOrderDisplay)},
+					},
+				)
+			}
+			deliveryFee, err = money.NewFromCode(zv.DeliveryFeeCents, zv.Currency)
+			if err != nil {
+				return err
+			}
+			zoneID = zv.ID
+			zoneName = zv.Name
+			zoneExtraMin = zv.ExtraETAMinutes
+		}
+
+		etaQuote, etaErr := dispatch.QuoteETA(mode, settings.ActiveTickets, zoneExtraMin, settings.ThrottlePolicy())
+		if etaErr != nil {
+			if errors.Is(etaErr, dispatch.ErrKitchenPaused) {
+				return api.NewProblem(http.StatusServiceUnavailable, "kitchen is currently paused due to high order volume")
+			}
+			return etaErr
+		}
+
+		taxMoney, err := subtotal.ApplyBasisPoints(k.taxBps)
+		if err != nil {
+			return err
+		}
+		var fixedTipPtr *money.Money
+		if fixedTipCents != nil {
+			ft, ftErr := money.New(*fixedTipCents, cur)
+			if ftErr != nil {
+				return ftErr
+			}
+			fixedTipPtr = &ft
+		}
+		tipMoney, tipErr := dispatch.ComputeTip(subtotal, tipBps, fixedTipPtr)
+		if tipErr != nil {
+			return api.UnprocessableEntity("invalid tip", map[string][]string{
+				"tip": {tipErr.Error()},
+			})
+		}
+
+		totalMoney, err := subtotal.Add(deliveryFee)
+		if err != nil {
+			return err
+		}
+		totalMoney, err = totalMoney.Add(taxMoney)
+		if err != nil {
+			return err
+		}
+		totalMoney, err = totalMoney.Add(tipMoney)
+		if err != nil {
+			return err
+		}
+
+		// Acquire an atomic kitchen pacing hold to prevent runaway checkout bursts.
+		now := k.now()
+		pacingKey := now.Truncate(15 * time.Minute).Format("20060102T1504")
+		hold, holdErr := k.holdsMgr.Acquire(txCtx, holds.AcquireInput{
+			ResourceType:  "kitchen_pacing",
+			ResourceKey:   pacingKey,
+			OwnerKey:      orderID,
+			Quantity:      1,
+			TotalCapacity: settings.PacingCapacity,
+			TTL:           k.holdTTL,
+		})
+		if holdErr != nil {
+			if errors.Is(holdErr, holds.ErrInsufficientCapacity) {
+				return api.Conflict("kitchen pacing capacity reached for the current window; please try again shortly")
+			}
+			return holdErr
+		}
+
+		addrJSON, err := json.Marshal(addr)
+		if err != nil {
+			return err
+		}
+		var ownerArg, latArg, lngArg any
+		if actor.ownerID != "" {
+			ownerArg = actor.ownerID
+		}
+		if point != nil {
+			latArg = point.Lat
+			lngArg = point.Lng
+		}
+
+		nowStr := now.Format(fdTimeFormat)
+		if _, err := k.db.ExecContext(txCtx, `
+INSERT INTO fd_orders (
+	id, order_number, owner_id, customer_email, customer_name, order_mode,
+	status, payment_status, currency, subtotal_cents, delivery_fee_cents,
+	tax_cents, tip_cents, total_cents, quoted_eta_minutes,
+	delivery_zone_id, delivery_zone_name, delivery_address_json, delivery_lat, delivery_lng,
+	hold_id, payment_provider, payment_intent_id, notes, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			orderID, orderNum, ownerArg, email, strings.TrimSpace(in.CustomerName), string(mode),
+			string(dispatch.StatusReceived), "pending", cur.Code, subtotal.Amount, deliveryFee.Amount,
+			taxMoney.Amount, tipMoney.Amount, totalMoney.Amount, etaQuote.TotalMinutes,
+			zoneID, zoneName, string(addrJSON), latArg, lngArg,
+			hold.ID, k.gateway.Name(), "", strings.TrimSpace(in.Notes), nowStr, nowStr,
+		); err != nil {
+			return fmt.Errorf("inserting order: %w", err)
+		}
+
+		for _, oi := range orderItems {
+			selJSON, mErr := json.Marshal(oi.SelectedModifiers)
+			if mErr != nil {
+				return mErr
+			}
+			if _, err := k.db.ExecContext(txCtx, `
+INSERT INTO fd_order_items (
+	id, order_id, menu_item_id, title_snapshot, base_price_cents,
+	modifiers_total_cents, unit_price_cents, quantity, line_total_cents, selected_modifiers_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				oi.ID, oi.OrderID, oi.MenuItemID, oi.TitleSnapshot, oi.BasePriceCents,
+				oi.ModifiersCents, oi.UnitPriceCents, oi.Quantity, oi.LineTotalCents, string(selJSON),
+			); err != nil {
+				return fmt.Errorf("inserting order item: %w", err)
+			}
+		}
+
+		stages, _ := dispatch.StagesForMode(mode)
+		nextSt, _ := dispatch.NextStatus(mode, dispatch.StatusReceived)
+		order = Order{
+			ID:                 orderID,
+			OrderNumber:        orderNum,
+			OwnerID:            actor.ownerID,
+			CustomerEmail:      email,
+			CustomerName:       strings.TrimSpace(in.CustomerName),
+			OrderMode:          mode,
+			Status:             dispatch.StatusReceived,
+			NextStatus:         nextSt,
+			Stages:             stages,
+			PaymentStatus:      "pending",
+			Currency:           cur.Code,
+			SubtotalCents:      subtotal.Amount,
+			SubtotalDisplay:    subtotal.Format(),
+			DeliveryFeeCents:   deliveryFee.Amount,
+			DeliveryFeeDisplay: deliveryFee.Format(),
+			TaxCents:           taxMoney.Amount,
+			TaxDisplay:         taxMoney.Format(),
+			TipCents:           tipMoney.Amount,
+			TipDisplay:         tipMoney.Format(),
+			TotalCents:         totalMoney.Amount,
+			TotalDisplay:       totalMoney.Format(),
+			QuotedETAMinutes:   etaQuote.TotalMinutes,
+			DeliveryZoneID:     zoneID,
+			DeliveryZoneName:   zoneName,
+			DeliveryAddress:    addr,
+			DeliveryPoint:      point,
+			HoldID:             hold.ID,
+			PaymentProvider:    k.gateway.Name(),
+			Notes:              strings.TrimSpace(in.Notes),
+			Items:              orderItems,
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		}
+		return nil
+	})
+	if err != nil {
+		return CheckoutResult{}, err
+	}
+
+	// Execute payment gateway call outside the DB transaction.
+	totalMoney, err := money.NewFromCode(order.TotalCents, order.Currency)
+	if err != nil {
+		_ = k.CancelOrderPayment(ctx, order.ID)
+		return CheckoutResult{}, err
+	}
+	paymentToken := strings.TrimSpace(in.PaymentToken)
+	if paymentToken == "" && k.gateway.Name() == payments.DevProviderName {
+		paymentToken = payments.DevTokenOK
+	}
+
+	intent, err := k.gateway.CreateIntent(ctx, payments.CreateIntentInput{
+		IdempotencyKey: "fd_order:" + order.ID,
+		OrderID:        order.ID,
+		Amount:         totalMoney,
+		PaymentMethod:  paymentToken,
+		Description:    "Food Order " + order.OrderNumber,
+		Metadata: map[string]string{
+			"order_id":     order.ID,
+			"order_number": order.OrderNumber,
+			"cart_id":      cart.ID,
+		},
+	})
+	if err != nil {
+		_ = k.CancelOrderPayment(ctx, order.ID)
+		if errors.Is(err, payments.ErrPaymentDeclined) {
+			return CheckoutResult{}, api.UnprocessableEntity("payment was declined", map[string][]string{
+				"payment_token": {"your card was declined; please try another payment method"},
+			})
+		}
+		if errors.Is(err, payments.ErrInvalidInput) {
+			return CheckoutResult{}, api.UnprocessableEntity("invalid payment method", map[string][]string{
+				"payment_token": {err.Error()},
+			})
+		}
+		return CheckoutResult{}, fmt.Errorf("creating payment intent: %w", err)
+	}
+
+	order.PaymentProvider = intent.Provider
+	order.PaymentIntentID = intent.ID
+	_, _ = k.db.ExecContext(ctx, `
+UPDATE fd_orders SET payment_provider = ?, payment_intent_id = ?, updated_at = ? WHERE id = ?`,
+		intent.Provider, intent.ID, k.now().Format(fdTimeFormat), order.ID,
+	)
+
+	switch intent.Status {
+	case payments.StatusSucceeded:
+		finalized, finErr := k.FinalizeOrderPayment(
+			ctx,
+			order.ID,
+			cart.ID,
+			intent.Provider,
+			"direct:"+intent.ID,
+			payments.EventPaymentSucceeded,
+		)
+		if finErr != nil {
+			return CheckoutResult{}, finErr
+		}
+		return CheckoutResult{Order: finalized, ClientSecret: intent.ClientSecret}, nil
+
+	case payments.StatusFailed:
+		_ = k.CancelOrderPayment(ctx, order.ID)
+		return CheckoutResult{}, api.UnprocessableEntity("payment was declined", map[string][]string{
+			"payment_token": {"your card was declined; please try another payment method"},
+		})
+
+	default:
+		return CheckoutResult{Order: order, ClientSecret: intent.ClientSecret}, nil
+	}
+}
+
+// FinalizeOrderPayment idempotently confirms payment inside db.Atomic, commits
+// the pacing hold, clears the cart, enqueues a confirmation email, and publishes
+// kds.ticket.created to kds:tickets via db.OnCommit.
+func (k *KitchenApp) FinalizeOrderPayment(
+	ctx context.Context,
+	orderID string,
+	cartID string,
+	provider string,
+	eventID string,
+	eventType string,
+) (Order, error) {
+	var finalized Order
+	err := k.db.Atomic(ctx, func(txCtx context.Context) error {
+		firstTime, recErr := k.eventStore.RecordOnce(txCtx, provider, eventID, eventType)
+		if recErr != nil {
+			return recErr
+		}
+		if !firstTime {
+			existing, loadErr := k.getOrderByID(txCtx, orderID)
+			if loadErr != nil {
+				return loadErr
+			}
+			finalized = existing
+			return nil
+		}
+
+		ord, loadErr := k.getOrderByID(txCtx, orderID)
+		if loadErr != nil {
+			return loadErr
+		}
+		if ord.PaymentStatus == "paid" {
+			finalized = ord
+			return nil
+		}
+		if ord.HoldID != "" {
+			if err := k.holdsMgr.Commit(txCtx, ord.HoldID); err != nil && !errors.Is(err, holds.ErrHoldNotActive) {
+				return fmt.Errorf("committing kitchen pacing hold: %w", err)
+			}
+		}
+
+		now := k.now()
+		nowStr := now.Format(fdTimeFormat)
+		if _, err := k.db.ExecContext(txCtx, `
+UPDATE fd_orders SET payment_status = 'paid', updated_at = ? WHERE id = ?`,
+			nowStr, ord.ID,
+		); err != nil {
+			return fmt.Errorf("marking order paid: %w", err)
+		}
+
+		if cartID != "" {
+			_, _ = k.db.ExecContext(txCtx, `DELETE FROM fd_cart_items WHERE cart_id = ?`, cartID)
+		} else if ord.OwnerID != "" {
+			var ownerCartID string
+			if qErr := k.db.QueryRowContext(txCtx, `SELECT id FROM fd_carts WHERE owner_id = ?`, ord.OwnerID).Scan(&ownerCartID); qErr == nil {
+				_, _ = k.db.ExecContext(txCtx, `DELETE FROM fd_cart_items WHERE cart_id = ?`, ownerCartID)
+			}
+		}
+
+		ord.PaymentStatus = "paid"
+		ord.UpdatedAt = now
+		finalized = ord
+
+		if k.mailer != nil && ord.CustomerEmail != "" {
+			var body strings.Builder
+			fmt.Fprintf(&body, "Thank you for your %s order %s!\nEstimated ETA: %d minutes.\n\n", ord.OrderMode, ord.OrderNumber, ord.QuotedETAMinutes)
+			for _, item := range ord.Items {
+				fmt.Fprintf(&body, "- %s x%d: %s\n", item.TitleSnapshot, item.Quantity, item.LineTotalDisplay)
+			}
+			fmt.Fprintf(&body, "\nSubtotal: %s\nDelivery Fee: %s\nTax: %s\nTip: %s\nTotal: %s\n",
+				ord.SubtotalDisplay, ord.DeliveryFeeDisplay, ord.TaxDisplay, ord.TipDisplay, ord.TotalDisplay,
+			)
+			if _, mailErr := k.mailer.SendAsync(txCtx, mail.Message{
+				To:       []string{ord.CustomerEmail},
+				Subject:  fmt.Sprintf("Order confirmed: %s", ord.OrderNumber),
+				TextBody: body.String(),
+			}); mailErr != nil {
+				return fmt.Errorf("enqueuing confirmation email: %w", mailErr)
+			}
+		}
+
+		payload := makeOrderEventPayload(finalized)
+		return db.OnCommit(txCtx, func(commitCtx context.Context) error {
+			if k.hub == nil {
+				return nil
+			}
+			_, _, _ = k.hub.Publish(commitCtx, kdsTicketsTopic, "kds.ticket.created", payload)
+			_, _, _ = k.hub.Publish(commitCtx, orderTopicPrefix+finalized.ID, "order.updated", payload)
+			if finalized.OwnerID != "" {
+				_, _, _ = k.hub.PublishToUser(commitCtx, finalized.OwnerID, "order.updated", payload)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return Order{}, err
+	}
+	return finalized, nil
+}
+
+// CancelOrderPayment releases the pacing hold and marks an unpaid order canceled.
+func (k *KitchenApp) CancelOrderPayment(ctx context.Context, orderID string) error {
+	return k.db.Atomic(ctx, func(txCtx context.Context) error {
+		ord, err := k.getOrderByID(txCtx, orderID)
+		if err != nil {
+			return err
+		}
+		if ord.HoldID != "" {
+			if relErr := k.holdsMgr.Release(txCtx, ord.HoldID); relErr != nil &&
+				!errors.Is(relErr, holds.ErrHoldNotFound) && !errors.Is(relErr, holds.ErrHoldNotActive) {
+				return relErr
+			}
+		}
+		if ord.PaymentStatus == "pending" {
+			nowStr := k.now().Format(fdTimeFormat)
+			_, err = k.db.ExecContext(txCtx, `
+UPDATE fd_orders SET payment_status = 'failed', status = 'canceled', canceled_at = ?, updated_at = ? WHERE id = ?`,
+				nowStr, nowStr, ord.ID,
+			)
+			return err
+		}
+		return nil
+	})
+}
+
+// HandlePaymentWebhook verifies raw provider signatures and idempotently applies
+// payment.succeeded / payment.failed webhook events.
+func (k *KitchenApp) HandlePaymentWebhook(ctx context.Context, provider string, r *http.Request) (payments.WebhookEvent, error) {
+	if !strings.EqualFold(strings.TrimSpace(provider), k.gateway.Name()) {
+		return payments.WebhookEvent{}, api.NotFound("unknown payment provider")
+	}
+	ev, err := k.gateway.ParseWebhook(r)
+	if err != nil {
+		if errors.Is(err, payments.ErrInvalidWebhookSignature) {
+			return payments.WebhookEvent{}, api.Unauthorized("invalid webhook signature")
+		}
+		return payments.WebhookEvent{}, api.BadRequest("invalid webhook payload")
+	}
+
+	orderID := strings.TrimSpace(ev.OrderID)
+	if orderID == "" && ev.IntentID != "" {
+		_ = k.db.QueryRowContext(ctx, `SELECT id FROM fd_orders WHERE payment_intent_id = ?`, ev.IntentID).Scan(&orderID)
+	}
+	if orderID == "" {
+		return ev, nil
+	}
+
+	switch ev.Type {
+	case payments.EventPaymentSucceeded:
+		if _, err := k.FinalizeOrderPayment(ctx, orderID, "", ev.Provider, ev.ID, ev.Type); err != nil {
+			return payments.WebhookEvent{}, err
+		}
+	case payments.EventPaymentFailed:
+		if err := k.CancelOrderPayment(ctx, orderID); err != nil {
+			return payments.WebhookEvent{}, err
+		}
+	}
+	return ev, nil
+}
+
+// -----------------------------------------------------------------------------
+// Orders (BOLA-Guarded) & KDS Operations
+// -----------------------------------------------------------------------------
+
+// ListOrdersForOwner returns all orders placed by ownerID ordered newest first.
+func (k *KitchenApp) ListOrdersForOwner(ctx context.Context, ownerID string) ([]Order, error) {
+	rows, err := k.db.QueryContext(ctx, `
+SELECT id FROM fd_orders WHERE owner_id = ? ORDER BY created_at DESC`, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	orders := make([]Order, 0, len(ids))
+	for _, id := range ids {
+		ord, err := k.getOrderByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		orders = append(orders, ord)
+	}
+	return orders, nil
+}
+
+// GetOrderForActor returns an order only if actor owns it or holds kitchen.manage / staff access.
+func (k *KitchenApp) GetOrderForActor(ctx context.Context, actor *identity.Identity, orderID string) (Order, error) {
+	if actor == nil || !actor.IsActive() {
+		return Order{}, api.Unauthorized("authentication required")
+	}
+	ord, err := k.getOrderByID(ctx, strings.TrimSpace(orderID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Order{}, api.NotFound("order not found")
+		}
+		return Order{}, err
+	}
+	if ord.OwnerID != actor.ID && !k.canManageKitchen(ctx, actor) {
+		return Order{}, api.Forbidden("you do not have permission to view this order")
+	}
+	return ord, nil
+}
+
+// ListActiveTickets returns paid KDS tickets ordered FIFO (oldest first).
+func (k *KitchenApp) ListActiveTickets(ctx context.Context, includeCompleted bool) ([]Order, error) {
+	query := `SELECT id FROM fd_orders WHERE payment_status = 'paid'`
+	if !includeCompleted {
+		query += ` AND status IN ('received', 'prepping', 'ready', 'out_for_delivery')`
+	}
+	query += ` ORDER BY created_at ASC`
+
+	rows, err := k.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	tickets := make([]Order, 0, len(ids))
+	for _, id := range ids {
+		ord, err := k.getOrderByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		tickets = append(tickets, ord)
+	}
+	return tickets, nil
+}
+
+// AdvanceTicket transitions a paid KDS ticket to its next valid mode-aware
+// status (or to targetStatus when explicitly provided) inside db.Atomic, and
+// publishes order.updated to kds:tickets, order:<id>, and user:<owner_id> via db.OnCommit.
+func (k *KitchenApp) AdvanceTicket(ctx context.Context, orderID string, targetStatus dispatch.TicketStatus) (Order, error) {
+	var updated Order
+	err := k.db.Atomic(ctx, func(txCtx context.Context) error {
+		ord, loadErr := k.getOrderByID(txCtx, strings.TrimSpace(orderID))
+		if loadErr != nil {
+			if errors.Is(loadErr, sql.ErrNoRows) {
+				return api.NotFound("ticket not found")
+			}
+			return loadErr
+		}
+		if ord.PaymentStatus != "paid" {
+			return api.Conflict("cannot advance an unpaid order ticket")
+		}
+
+		next := targetStatus
+		if next == "" {
+			computed, ok := dispatch.NextStatus(ord.OrderMode, ord.Status)
+			if !ok {
+				return api.Conflict(fmt.Sprintf("ticket in status %q has no next stage", ord.Status))
+			}
+			next = computed
+		} else {
+			if err := dispatch.ValidateTransition(ord.OrderMode, ord.Status, next); err != nil {
+				return api.UnprocessableEntity(err.Error(), map[string][]string{
+					"status": {err.Error()},
+				})
+			}
+		}
+
+		now := k.now()
+		nowStr := now.Format(fdTimeFormat)
+		var stageCol string
+		switch next {
+		case dispatch.StatusPrepping:
+			stageCol = "prepping_at"
+			ord.PreppingAt = nowStr
+		case dispatch.StatusReady:
+			stageCol = "ready_at"
+			ord.ReadyAt = nowStr
+		case dispatch.StatusOutForDelivery:
+			stageCol = "out_for_delivery_at"
+			ord.OutForDeliveryAt = nowStr
+		case dispatch.StatusCompleted:
+			stageCol = "completed_at"
+			ord.CompletedAt = nowStr
+		case dispatch.StatusCanceled:
+			stageCol = "canceled_at"
+			ord.CanceledAt = nowStr
+		}
+
+		if stageCol != "" {
+			if _, execErr := k.db.ExecContext(txCtx,
+				fmt.Sprintf(`UPDATE fd_orders SET status = ?, %s = ?, updated_at = ? WHERE id = ?`, stageCol),
+				string(next), nowStr, nowStr, ord.ID,
+			); execErr != nil {
+				return fmt.Errorf("advancing ticket %s: %w", ord.ID, execErr)
+			}
+		} else {
+			if _, execErr := k.db.ExecContext(txCtx, `
+UPDATE fd_orders SET status = ?, updated_at = ? WHERE id = ?`,
+				string(next), nowStr, ord.ID,
+			); execErr != nil {
+				return fmt.Errorf("advancing ticket %s: %w", ord.ID, execErr)
+			}
+		}
+
+		ord.Status = next
+		ord.NextStatus, _ = dispatch.NextStatus(ord.OrderMode, next)
+		ord.UpdatedAt = now
+		updated = ord
+
+		payload := makeOrderEventPayload(updated)
+		return db.OnCommit(txCtx, func(commitCtx context.Context) error {
+			if k.hub == nil {
+				return nil
+			}
+			_, _, _ = k.hub.Publish(commitCtx, kdsTicketsTopic, "order.updated", payload)
+			_, _, _ = k.hub.Publish(commitCtx, orderTopicPrefix+updated.ID, "order.updated", payload)
+			if updated.OwnerID != "" {
+				_, _, _ = k.hub.PublishToUser(commitCtx, updated.OwnerID, "order.updated", payload)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return Order{}, err
+	}
+	return updated, nil
+}
+
+func (k *KitchenApp) getOrderByID(ctx context.Context, orderID string) (Order, error) {
+	var (
+		o             Order
+		ownerID       sql.NullString
+		modeStr       string
+		statusStr     string
+		addrJSON      string
+		lat           sql.NullFloat64
+		lng           sql.NullFloat64
+		createdAtStr  string
+		updatedAtStr  string
+	)
+	err := k.db.QueryRowContext(ctx, `
+SELECT id, order_number, owner_id, customer_email, customer_name, order_mode,
+	status, payment_status, currency, subtotal_cents, delivery_fee_cents,
+	tax_cents, tip_cents, total_cents, quoted_eta_minutes,
+	delivery_zone_id, delivery_zone_name, delivery_address_json, delivery_lat, delivery_lng,
+	hold_id, payment_provider, payment_intent_id, notes,
+	created_at, updated_at, prepping_at, ready_at, out_for_delivery_at, completed_at, canceled_at
+FROM fd_orders WHERE id = ?`, orderID).Scan(
+		&o.ID, &o.OrderNumber, &ownerID, &o.CustomerEmail, &o.CustomerName, &modeStr,
+		&statusStr, &o.PaymentStatus, &o.Currency, &o.SubtotalCents, &o.DeliveryFeeCents,
+		&o.TaxCents, &o.TipCents, &o.TotalCents, &o.QuotedETAMinutes,
+		&o.DeliveryZoneID, &o.DeliveryZoneName, &addrJSON, &lat, &lng,
+		&o.HoldID, &o.PaymentProvider, &o.PaymentIntentID, &o.Notes,
+		&createdAtStr, &updatedAtStr, &o.PreppingAt, &o.ReadyAt, &o.OutForDeliveryAt, &o.CompletedAt, &o.CanceledAt,
+	)
+	if err != nil {
+		return Order{}, err
+	}
+	if ownerID.Valid {
+		o.OwnerID = ownerID.String
+	}
+	o.OrderMode = dispatch.OrderMode(modeStr)
+	o.Status = dispatch.TicketStatus(statusStr)
+	o.NextStatus, _ = dispatch.NextStatus(o.OrderMode, o.Status)
+	o.Stages, _ = dispatch.StagesForMode(o.OrderMode)
+	_ = json.Unmarshal([]byte(addrJSON), &o.DeliveryAddress)
+	if lat.Valid && lng.Valid {
+		o.DeliveryPoint = &dispatch.Point{Lat: lat.Float64, Lng: lng.Float64}
+	}
+	o.SubtotalDisplay = formatMoneyMinor(o.SubtotalCents, o.Currency)
+	o.DeliveryFeeDisplay = formatMoneyMinor(o.DeliveryFeeCents, o.Currency)
+	o.TaxDisplay = formatMoneyMinor(o.TaxCents, o.Currency)
+	o.TipDisplay = formatMoneyMinor(o.TipCents, o.Currency)
+	o.TotalDisplay = formatMoneyMinor(o.TotalCents, o.Currency)
+	o.CreatedAt, _ = time.Parse(fdTimeFormat, createdAtStr)
+	o.UpdatedAt, _ = time.Parse(fdTimeFormat, updatedAtStr)
+
+	rows, err := k.db.QueryContext(ctx, `
+SELECT id, order_id, menu_item_id, title_snapshot, base_price_cents,
+	modifiers_total_cents, unit_price_cents, quantity, line_total_cents, selected_modifiers_json
+FROM fd_order_items WHERE order_id = ?`, o.ID)
+	if err != nil {
+		return Order{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	items := []OrderItem{}
+	for rows.Next() {
+		var (
+			oi      OrderItem
+			selJSON string
+		)
+		if scanErr := rows.Scan(
+			&oi.ID, &oi.OrderID, &oi.MenuItemID, &oi.TitleSnapshot, &oi.BasePriceCents,
+			&oi.ModifiersCents, &oi.UnitPriceCents, &oi.Quantity, &oi.LineTotalCents, &selJSON,
+		); scanErr != nil {
+			return Order{}, scanErr
+		}
+		_ = json.Unmarshal([]byte(selJSON), &oi.SelectedModifiers)
+		oi.UnitPriceDisplay = formatMoneyMinor(oi.UnitPriceCents, o.Currency)
+		oi.LineTotalDisplay = formatMoneyMinor(oi.LineTotalCents, o.Currency)
+		items = append(items, oi)
+	}
+	if err := rows.Err(); err != nil {
+		return Order{}, err
+	}
+	o.Items = items
+	return o, nil
+}
+
+// -----------------------------------------------------------------------------
+// Helpers & Scanners
+// -----------------------------------------------------------------------------
+
+func priceMenuItemSelection(item MenuItem, qty int64, selectedOptionIDs []string) (dispatch.PricedLineItem, error) {
+	base, err := money.NewFromCode(item.PriceCents, item.Currency)
+	if err != nil {
+		return dispatch.PricedLineItem{}, err
+	}
+	groups, err := toDispatchModifierGroups(item.ModifierGroups)
+	if err != nil {
+		return dispatch.PricedLineItem{}, err
+	}
+	priced, err := dispatch.PriceLineItem(base, qty, groups, selectedOptionIDs)
+	if err != nil {
+		if verr, ok := errors.AsType[*dispatch.ModifierValidationError](err); ok {
+			return dispatch.PricedLineItem{}, api.UnprocessableEntity("invalid modifier selections", verr.FieldErrors())
+		}
+		return dispatch.PricedLineItem{}, api.UnprocessableEntity(err.Error(), map[string][]string{
+			"modifiers": {err.Error()},
+		})
+	}
+	return priced, nil
+}
+
+func makeOrderEventPayload(o Order) OrderEventPayload {
+	return OrderEventPayload{
+		OrderID:          o.ID,
+		OrderNumber:      o.OrderNumber,
+		OrderMode:        o.OrderMode,
+		Status:           o.Status,
+		NextStatus:       o.NextStatus,
+		QuotedETAMinutes: o.QuotedETAMinutes,
+		UpdatedAt:        o.UpdatedAt,
+	}
+}
+
+func nextAvailableLabel(dp dispatch.Daypart, now time.Time) string {
+	loc, err := time.LoadLocation(dp.Timezone)
+	if err != nil {
+		return ""
+	}
+	local := now.In(loc)
+	curMin := local.Hour()*60 + local.Minute()
+	matchesDay := func(wd time.Weekday) bool {
+		if len(dp.Weekdays) == 0 {
+			return true
+		}
+		return slices.Contains(dp.Weekdays, wd)
+	}
+
+	for offset := 0; offset <= 7; offset++ {
+		day := time.Date(local.Year(), local.Month(), local.Day()+offset, 0, 0, 0, 0, loc)
+		if !matchesDay(day.Weekday()) {
+			continue
+		}
+		if offset == 0 && dp.StartMinute <= curMin {
+			continue
+		}
+		openAt := time.Date(day.Year(), day.Month(), day.Day(), dp.StartMinute/60, dp.StartMinute%60, 0, 0, loc)
+		clockStr := openAt.Format("3:04 PM")
+		switch offset {
+		case 0:
+			return "Available today at " + clockStr
+		case 1:
+			return "Available tomorrow at " + clockStr
+		default:
+			return "Available " + openAt.Format("Mon") + " at " + clockStr
+		}
+	}
+	return ""
+}
+
+func formatMoneyMinor(amount int64, curCode string) string {
+	m, err := money.NewFromCode(amount, curCode)
+	if err != nil {
+		return fmt.Sprintf("%s %d", curCode, amount)
+	}
+	return m.Format()
+}
+
+func escapeSQLiteLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func scanDaypart(s scanner) (DaypartView, error) {
+	var (
+		d            DaypartView
+		weekdaysJSON string
+	)
+	if err := s.Scan(&d.ID, &d.Slug, &d.Name, &d.Timezone, &weekdaysJSON, &d.StartMinute, &d.EndMinute, &d.Active); err != nil {
+		return DaypartView{}, err
+	}
+	var rawDays []int
+	_ = json.Unmarshal([]byte(weekdaysJSON), &rawDays)
+	d.Weekdays = make([]time.Weekday, len(rawDays))
+	for i, w := range rawDays {
+		d.Weekdays[i] = time.Weekday(w)
+	}
+	return d, nil
+}
+
+func scanMenuItem(s scanner) (MenuItem, error) {
+	var (
+		m          MenuItem
+		createdStr string
+		updatedStr string
+	)
+	if err := s.Scan(
+		&m.ID, &m.Slug, &m.Title, &m.Description, &m.Category, &m.DaypartID,
+		&m.PriceCents, &m.Currency, &m.Active, &createdStr, &updatedStr,
+	); err != nil {
+		return MenuItem{}, err
+	}
+	m.PriceDisplay = formatMoneyMinor(m.PriceCents, m.Currency)
+	m.CreatedAt, _ = time.Parse(fdTimeFormat, createdStr)
+	m.UpdatedAt, _ = time.Parse(fdTimeFormat, updatedStr)
+	return m, nil
+}
+
+func scanDeliveryZone(s scanner) (DeliveryZoneView, error) {
+	var (
+		z           DeliveryZoneView
+		polygonJSON string
+		createdStr  string
+		updatedStr  string
+	)
+	if err := s.Scan(
+		&z.ID, &z.Slug, &z.Name, &z.Priority, &z.Center.Lat, &z.Center.Lng, &z.RadiusMeters, &polygonJSON,
+		&z.DeliveryFeeCents, &z.MinOrderCents, &z.Currency, &z.ExtraETAMinutes, &z.Active, &createdStr, &updatedStr,
+	); err != nil {
+		return DeliveryZoneView{}, err
+	}
+	_ = json.Unmarshal([]byte(polygonJSON), &z.Polygon)
+	z.DeliveryFeeDisplay = formatMoneyMinor(z.DeliveryFeeCents, z.Currency)
+	z.MinOrderDisplay = formatMoneyMinor(z.MinOrderCents, z.Currency)
+	z.CreatedAt, _ = time.Parse(fdTimeFormat, createdStr)
+	z.UpdatedAt, _ = time.Parse(fdTimeFormat, updatedStr)
+	return z, nil
+}

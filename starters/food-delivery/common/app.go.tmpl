@@ -1,0 +1,104 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"[[ .ButterflyModule ]]/admin"
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth"
+	"[[ .ButterflyModule ]]/cache"
+	"[[ .ButterflyModule ]]/cli"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/mail"
+	"[[ .ButterflyModule ]]/openapi"
+	"[[ .ButterflyModule ]]/realtime"
+	"[[ .ButterflyModule ]]/storage"
+	"[[ .ButterflyModule ]]/tasks"
+)
+
+// AppModules wires Butterfly's built-in batteries (including auth-aware
+// realtime SSE/WS with kitchen topic authorization) together with KitchenApp
+// so the CLI binary and testkit suites execute the exact same app graph.
+func AppModules(kitchenApp *KitchenApp, mailOpts []mail.AppOption, authOpts ...auth.Option) []app.App {
+	if kitchenApp == nil {
+		kitchenApp = NewKitchenApp()
+	}
+	authOptions := append([]auth.Option{auth.WithIssuer("[[ .ProjectName ]]")}, authOpts...)
+	return []app.App{
+		auth.NewApp(authOptions...),
+		tasks.NewApp(),
+		mail.NewApp(mailOpts...),
+		storage.NewApp(storage.WithMountLocalHandler("/storage")),
+		cache.NewApp(),
+		realtime.NewApp(realtime.WithTopicAuthorizer(kitchenApp.AuthorizeTopic)),
+		admin.NewApp(admin.WithSiteOptions(admin.WithTitle("[[ .Title ]] Admin"))),
+		kitchenApp,
+	}
+}
+
+// AppOpenAPIConfig returns the OpenAPI 3.1 metadata and security schemes for
+// headless mobile, web, kiosk, and KDS integrations.
+func AppOpenAPIConfig() openapi.Config {
+	return openapi.Config{
+		Title:       "[[ .Title ]] Food & Delivery API",
+		Version:     "0.1.0",
+		Description: "Food ordering, local delivery geofencing, kitchen load throttling, and live SSE Kitchen Display System (KDS) built with Butterfly.",
+		Servers: []openapi.Server{
+			{URL: "http://127.0.0.1:8080", Description: "Local development server"},
+		},
+		SpecPath: "/openapi.json",
+		SecuritySchemes: map[string]*openapi.SecurityScheme{
+			"bearerAuth": {
+				Type:         "http",
+				Scheme:       "bearer",
+				BearerFormat: "JWT",
+				Description:  "API mode: opaque session token or tokenized JWT via Authorization: Bearer <token>",
+			},
+			"sessionCookie": {
+				Type:        "apiKey",
+				In:          "cookie",
+				Name:        "bf_session",
+				Description: "Browser mode: HttpOnly session cookie paired with X-CSRF-Token header",
+			},
+		},
+	}
+}
+
+// AppCLIOptions builds the Cobra management CLI options for this project.
+func AppCLIOptions(kitchenApp *KitchenApp, authOpts ...auth.Option) cli.Options {
+	return cli.Options{
+		Name:        "[[ .ProjectName ]]",
+		Description: "[[ .Title ]] — Food & local delivery app with live KDS built with Butterfly",
+		Version:     "0.1.0",
+		Apps:        AppModules(kitchenApp, nil, authOpts...),
+		OpenAPI:     AppOpenAPIConfig(),
+	}
+}
+
+// buildPaymentGatewayFromEnv selects DevGateway (default for zero-config local
+// runs) or StripeGateway when BUTTERFLY_PAYMENT_PROVIDER=stripe is configured.
+func buildPaymentGatewayFromEnv() (payments.Gateway, error) {
+	provider := strings.ToLower(strings.TrimSpace(os.Getenv("BUTTERFLY_PAYMENT_PROVIDER")))
+	switch provider {
+	case "", payments.DevProviderName:
+		var opts []payments.DevOption
+		if secret := strings.TrimSpace(os.Getenv("BUTTERFLY_DEV_WEBHOOK_SECRET")); secret != "" {
+			opts = append(opts, payments.WithDevWebhookSecret(secret))
+		}
+		return payments.NewDevGateway(opts...)
+	case payments.StripeProviderName:
+		secretKey := strings.TrimSpace(os.Getenv("BUTTERFLY_STRIPE_SECRET_KEY"))
+		var opts []payments.StripeOption
+		if whSecret := strings.TrimSpace(os.Getenv("BUTTERFLY_STRIPE_WEBHOOK_SECRET")); whSecret != "" {
+			opts = append(opts, payments.WithStripeWebhookSecret(whSecret))
+		}
+		if baseURL := strings.TrimSpace(os.Getenv("BUTTERFLY_STRIPE_BASE_URL")); baseURL != "" {
+			opts = append(opts, payments.WithStripeBaseURL(baseURL))
+		}
+		return payments.NewStripeGateway(secretKey, opts...)
+	default:
+		return nil, fmt.Errorf("unsupported BUTTERFLY_PAYMENT_PROVIDER %q (expected dev or stripe)", provider)
+	}
+}

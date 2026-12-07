@@ -1,0 +1,32 @@
+{{ define "content" }}
+<div class="bf-container">
+  <section id="mode-bar-container" hx-get="/menu/mode-bar" hx-trigger="mode:updated from:body" hx-swap="innerHTML">
+    {{ template "mode_bar" . }}
+  </section>
+
+  <div id="modifier-modal"></div>
+
+  <div class="bf-card">
+    <div class="bf-row">
+      <div>
+        <h1>Menu</h1>
+        <p class="bf-muted">Freshly prepared to order with live kitchen pacing.</p>
+      </div>
+      <form method="get" action="/" hx-get="/" hx-target="#menu-grid-container" hx-push-url="true" class="bf-row">
+        <input type="search" name="q" value="{{ .Data.Query }}" placeholder="Search dishes..." class="bf-input" aria-label="Search dishes">
+        <button type="submit" class="bf-btn bf-btn-secondary">Filter</button>
+      </form>
+    </div>
+
+    <div class="bf-row">
+      {{ range .Data.Dayparts }}
+        <span class="bf-badge{{ if .ActiveNow }} bf-badge-success{{ end }}">{{ .Name }}{{ if .ActiveNow }} (Now){{ end }}</span>
+      {{ end }}
+    </div>
+  </div>
+
+  <section id="menu-grid-container">
+    {{ template "menu_grid" . }}
+  </section>
+</div>
+{{ end }}

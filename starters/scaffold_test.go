@@ -29,13 +29,15 @@ func TestRegistryListAndGet(t *testing.T) {
 	t.Parallel()
 
 	list := starters.List()
-	require.GreaterOrEqual(t, len(list), 3)
+	require.GreaterOrEqual(t, len(list), 4)
 	assert.Equal(t, "minimal", list[0].Name)
 	assert.Equal(t, 0, list[0].Level)
 	assert.Equal(t, "dtc", list[1].Name)
 	assert.Equal(t, 1, list[1].Level)
 	assert.Equal(t, "service", list[2].Name)
 	assert.Equal(t, 2, list[2].Level)
+	assert.Equal(t, "food-delivery", list[3].Name)
+	assert.Equal(t, 3, list[3].Level)
 
 	got, err := starters.Get("MINIMAL")
 	require.NoError(t, err)
@@ -57,6 +59,13 @@ func TestRegistryListAndGet(t *testing.T) {
 	assert.Equal(t, 2, gotService.Level)
 	assert.True(t, gotService.SupportsTemplate(starters.TemplateHTMX))
 	assert.True(t, gotService.SupportsTemplate(starters.TemplateHeadless))
+
+	gotFood, err := starters.Get("FOOD-DELIVERY")
+	require.NoError(t, err)
+	assert.Equal(t, "food-delivery", gotFood.Name)
+	assert.Equal(t, 3, gotFood.Level)
+	assert.True(t, gotFood.SupportsTemplate(starters.TemplateHTMX))
+	assert.True(t, gotFood.SupportsTemplate(starters.TemplateHeadless))
 
 	_, err = starters.Get("does-not-exist")
 	assert.ErrorIs(t, err, starters.ErrUnknownStarter)

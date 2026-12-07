@@ -1,0 +1,490 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/spf13/cobra"
+
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/perm"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/cli"
+	"[[ .ButterflyModule ]]/commerce/dispatch"
+)
+
+const (
+	seedDinerEmail      = "diner@example.com"
+	seedDinerPassword   = "butterfly-diner-pass"
+	seedKitchenEmail    = "kitchen@example.com"
+	seedKitchenPassword = "butterfly-kitchen-pass"
+	seedAdminEmail      = "admin@example.com"
+	seedAdminPassword   = "butterfly-admin-pass"
+)
+
+// RegisterCommands adds the idempotent `seed` CLI command creating demo
+// accounts (diner, kitchen staff with kitchen.manage, admin), Breakfast/Lunch/
+// Dinner/All-Day dayparts, 6 menu items with required & optional modifiers,
+// 2 delivery zones (Inner Radius + Extended Polygon), and default kitchen settings.
+func (k *KitchenApp) RegisterCommands(root *cobra.Command, rt *cli.Runtime) error {
+	seedCmd := &cobra.Command{
+		Use:   "seed",
+		Short: "Seed demo accounts, dayparts, menu items with modifiers, delivery zones, and kitchen settings (idempotent)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			e, cleanup, err := rt.StartAndDefer(cmd.Context(), cli.BuildOptions{
+				Listen:        false,
+				SkipChecks:    true,
+				EnableDB:      true,
+				LogWriter:     cmd.ErrOrStderr(),
+				FlagOverrides: map[string]any{"tasks.run_workers": false},
+			})
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+
+			flows, ok := app.Resolve[*flow.Service](e)
+			if !ok {
+				return fmt.Errorf("auth flow service not available")
+			}
+			ids, ok := app.Resolve[*identity.Store](e)
+			if !ok {
+				return fmt.Errorf("identity store not available")
+			}
+			perms, ok := app.Resolve[*perm.Service](e)
+			if !ok {
+				return fmt.Errorf("perm service not available")
+			}
+
+			if err := k.SeedDemoData(cmd.Context(), flows, ids, perms); err != nil {
+				return err
+			}
+
+			_, err = fmt.Fprintf(
+				cmd.OutOrStdout(),
+				"Seed complete.\nDiner login:   %s / %s\nKitchen login: %s / %s (permission: %s)\nAdmin login:   %s / %s\n",
+				seedDinerEmail, seedDinerPassword,
+				seedKitchenEmail, seedKitchenPassword, permKitchenManage,
+				seedAdminEmail, seedAdminPassword,
+			)
+			return err
+		},
+	}
+
+	root.AddCommand(seedCmd)
+	return nil
+}
+
+// SeedDemoData idempotently populates accounts, RBAC permissions, dayparts,
+// 6 menu items with modifiers, 2 delivery zones, and default kitchen settings.
+func (k *KitchenApp) SeedDemoData(
+	ctx context.Context,
+	flows *flow.Service,
+	ids *identity.Store,
+	perms *perm.Service,
+) error {
+	if flows != nil && ids != nil {
+		if _, err := flows.Register(
+			ctx,
+			seedDinerEmail,
+			seedDinerPassword,
+			map[string]any{"name": "Demo Diner"},
+			false,
+			session.IssueOptions{},
+		); err != nil && !errors.Is(err, identity.ErrDuplicateIdentifier) {
+			return fmt.Errorf("seeding demo diner: %w", err)
+		}
+
+		var kitchenStaffID string
+		if res, err := flows.Register(
+			ctx,
+			seedKitchenEmail,
+			seedKitchenPassword,
+			map[string]any{"name": "Chef Alex (Kitchen)"},
+			false,
+			session.IssueOptions{},
+		); err != nil && !errors.Is(err, identity.ErrDuplicateIdentifier) {
+			return fmt.Errorf("seeding demo kitchen staff: %w", err)
+		} else if res != nil && res.Identity != nil {
+			kitchenStaffID = res.Identity.ID
+		}
+		if kitchenStaffID == "" {
+			if existing, err := ids.GetByEmail(ctx, seedKitchenEmail); err == nil && existing != nil {
+				kitchenStaffID = existing.ID
+			}
+		}
+		if kitchenStaffID != "" {
+			if err := ids.SetSuperuser(ctx, kitchenStaffID, false, true); err != nil {
+				return fmt.Errorf("marking kitchen staff flag: %w", err)
+			}
+			if perms != nil {
+				if _, err := perms.CreateRole(ctx, kitchenStaffRole, "Kitchen staff managing KDS tickets and throttle pacing"); err != nil && !errors.Is(err, perm.ErrDuplicateRoleName) {
+					return fmt.Errorf("creating kitchen role: %w", err)
+				}
+				if err := perms.GrantPermissionToRole(ctx, kitchenStaffRole, permKitchenManage); err != nil {
+					return fmt.Errorf("granting %s permission: %w", permKitchenManage, err)
+				}
+				if err := perms.AssignRole(ctx, kitchenStaffID, kitchenStaffRole); err != nil {
+					return fmt.Errorf("assigning kitchen role: %w", err)
+				}
+			}
+		}
+
+		if _, err := flows.CreateSuperuser(ctx, seedAdminEmail, seedAdminPassword, "Bistro Admin"); err != nil && !errors.Is(err, identity.ErrDuplicateIdentifier) {
+			return fmt.Errorf("seeding demo admin: %w", err)
+		}
+	}
+
+	nowStr := k.now().Format(fdTimeFormat)
+
+	// 1. Default kitchen settings.
+	var existingSettings string
+	if err := k.db.QueryRowContext(ctx, `SELECT id FROM fd_kitchen_settings WHERE id = ?`, kitchenSettingsID).Scan(&existingSettings); errors.Is(err, sql.ErrNoRows) {
+		def := defaultKitchenSettings(k.now())
+		if _, execErr := k.db.ExecContext(ctx, `
+INSERT INTO fd_kitchen_settings (
+	id, manual_paused, base_prep_minutes, active_threshold, step_tickets,
+	penalty_minutes, max_prep_minutes, pause_at_active_tickets, pacing_capacity, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			kitchenSettingsID, def.ManualPaused, def.BasePrepMinutes, def.ActiveThreshold,
+			def.StepTickets, def.PenaltyMinutes, def.MaxPrepMinutes, def.PauseAtActiveTickets,
+			def.PacingCapacity, nowStr,
+		); execErr != nil {
+			return fmt.Errorf("seeding kitchen settings: %w", execErr)
+		}
+	} else if err != nil {
+		return err
+	}
+
+	// 2. Dayparts (Breakfast, Lunch, Dinner, All-Day in America/New_York).
+	type seedDaypart struct {
+		slug        string
+		name        string
+		timezone    string
+		startMinute int
+		endMinute   int
+	}
+	dayparts := []seedDaypart{
+		{slug: "breakfast", name: "Breakfast", timezone: "America/New_York", startMinute: 7 * 60, endMinute: 11 * 60},
+		{slug: "lunch", name: "Lunch", timezone: "America/New_York", startMinute: 11 * 60, endMinute: 16 * 60},
+		{slug: "dinner", name: "Dinner", timezone: "America/New_York", startMinute: 16 * 60, endMinute: 23 * 60},
+		{slug: "all-day", name: "All-Day", timezone: "America/New_York", startMinute: 0, endMinute: 24 * 60},
+	}
+
+	daypartIDBySlug := make(map[string]string, len(dayparts))
+	for _, dp := range dayparts {
+		var dpID string
+		err := k.db.QueryRowContext(ctx, `SELECT id FROM fd_dayparts WHERE slug = ?`, dp.slug).Scan(&dpID)
+		if errors.Is(err, sql.ErrNoRows) {
+			dpID = "dp_" + uuid.NewString()
+			if _, execErr := k.db.ExecContext(ctx, `
+INSERT INTO fd_dayparts (id, slug, name, timezone, weekdays_json, start_minute, end_minute, active, created_at, updated_at)
+VALUES (?, ?, ?, ?, '[0,1,2,3,4,5,6]', ?, ?, ?, ?, ?)`,
+				dpID, dp.slug, dp.name, dp.timezone, dp.startMinute, dp.endMinute, true, nowStr, nowStr,
+			); execErr != nil {
+				return fmt.Errorf("seeding daypart %s: %w", dp.slug, execErr)
+			}
+		} else if err != nil {
+			return err
+		}
+		daypartIDBySlug[dp.slug] = dpID
+	}
+
+	// 3. Six realistic menu items with required & optional modifier groups.
+	type seedOption struct {
+		name       string
+		deltaCents int64
+		available  bool
+	}
+	type seedGroup struct {
+		name      string
+		minSelect int
+		maxSelect int
+		options   []seedOption
+	}
+	type seedMenuItem struct {
+		slug        string
+		title       string
+		description string
+		category    string
+		daypartSlug string
+		priceCents  int64
+		sortOrder   int
+		groups      []seedGroup
+	}
+
+	menuItems := []seedMenuItem{
+		{
+			slug:        "brioche-breakfast-sandwich",
+			title:       "Brioche Breakfast Sandwich",
+			description: "Pasture-raised egg, sharp cheddar, and chive aioli on griddled brioche.",
+			category:    "Breakfast",
+			daypartSlug: "breakfast",
+			priceCents:  1150,
+			sortOrder:   1,
+			groups: []seedGroup{
+				{
+					name: "Egg Style", minSelect: 1, maxSelect: 1,
+					options: []seedOption{
+						{name: "Soft Scramble", deltaCents: 0, available: true},
+						{name: "Over Medium", deltaCents: 0, available: true},
+						{name: "Egg Whites Only", deltaCents: 100, available: true},
+					},
+				},
+				{
+					name: "Breakfast Add-Ons", minSelect: 0, maxSelect: 3,
+					options: []seedOption{
+						{name: "Smoked Bacon", deltaCents: 250, available: true},
+						{name: "Sliced Avocado", deltaCents: 200, available: true},
+						{name: "Truffle Hash Brown", deltaCents: 300, available: false},
+					},
+				},
+			},
+		},
+		{
+			slug:        "buttermilk-pancake-stack",
+			title:       "Buttermilk Pancake Stack",
+			description: "Three fluffy sourdough-buttermilk cakes with cultured butter.",
+			category:    "Breakfast",
+			daypartSlug: "breakfast",
+			priceCents:  1200,
+			sortOrder:   2,
+			groups: []seedGroup{
+				{
+					name: "Sweet Toppings", minSelect: 0, maxSelect: 2,
+					options: []seedOption{
+						{name: "Fresh Berries", deltaCents: 250, available: true},
+						{name: "Whipped Cream", deltaCents: 100, available: true},
+						{name: "Pure Vermont Maple", deltaCents: 150, available: true},
+					},
+				},
+			},
+		},
+		{
+			slug:        "crispy-chicken-sando",
+			title:       "Crispy Chicken Sando",
+			description: "Buttermilk-brined chicken thigh, house pickles, and fennel slaw on potato bun.",
+			category:    "Sandwiches",
+			daypartSlug: "lunch",
+			priceCents:  1450,
+			sortOrder:   3,
+			groups: []seedGroup{
+				{
+					name: "Heat Level", minSelect: 1, maxSelect: 1,
+					options: []seedOption{
+						{name: "Classic Mild", deltaCents: 0, available: true},
+						{name: "Nashville Hot", deltaCents: 0, available: true},
+						{name: "Scorpion Glaze", deltaCents: 75, available: true},
+					},
+				},
+				{
+					name: "Sandwich Extras", minSelect: 0, maxSelect: 2,
+					options: []seedOption{
+						{name: "Extra Dill Pickles", deltaCents: 0, available: true},
+						{name: "Aged Cheddar", deltaCents: 150, available: true},
+						{name: "Extra Fennel Slaw", deltaCents: 100, available: true},
+					},
+				},
+			},
+		},
+		{
+			slug:        "harvest-grain-bowl",
+			title:       "Harvest Grain Bowl",
+			description: "Warm farro, roasted sweet potato, baby kale, crispy chickpeas, and lemon herb vinaigrette.",
+			category:    "Bowls",
+			daypartSlug: "all-day",
+			priceCents:  1350,
+			sortOrder:   4,
+			groups: []seedGroup{
+				{
+					name: "Choose Protein", minSelect: 1, maxSelect: 1,
+					options: []seedOption{
+						{name: "Herb Roasted Tofu", deltaCents: 0, available: true},
+						{name: "Chargrilled Chicken", deltaCents: 300, available: true},
+						{name: "Seared Wild Salmon", deltaCents: 500, available: true},
+					},
+				},
+				{
+					name: "Bowl Add-Ons", minSelect: 0, maxSelect: 3,
+					options: []seedOption{
+						{name: "Tahini Drizzle", deltaCents: 0, available: true},
+						{name: "Avocado Half", deltaCents: 200, available: true},
+						{name: "Soft-Boiled Egg", deltaCents: 175, available: true},
+					},
+				},
+			},
+		},
+		{
+			slug:        "woodfired-margherita-pizza",
+			title:       "Wood-Fired Margherita Pizza",
+			description: "San Marzano tomatoes, fior di latte mozzarella, fresh basil, and cold-pressed olive oil.",
+			category:    "Dinner Mains",
+			daypartSlug: "dinner",
+			priceCents:  1700,
+			sortOrder:   5,
+			groups: []seedGroup{
+				{
+					name: "Crust Style", minSelect: 1, maxSelect: 1,
+					options: []seedOption{
+						{name: "72-Hour Sourdough", deltaCents: 0, available: true},
+						{name: "Gluten-Free Crust", deltaCents: 300, available: true},
+					},
+				},
+				{
+					name: "Artisan Toppings", minSelect: 0, maxSelect: 3,
+					options: []seedOption{
+						{name: "Creamy Burrata", deltaCents: 350, available: true},
+						{name: "Calabrian Hot Honey", deltaCents: 150, available: true},
+						{name: "Prosciutto di Parma", deltaCents: 400, available: true},
+					},
+				},
+			},
+		},
+		{
+			slug:        "house-smash-burger",
+			title:       "House Double Smash Burger",
+			description: "Two seared dry-aged patties, caramelized onions, house sauce, and sesame potato bun.",
+			category:    "Burgers",
+			daypartSlug: "all-day",
+			priceCents:  1550,
+			sortOrder:   6,
+			groups: []seedGroup{
+				{
+					name: "Cheese Selection", minSelect: 1, maxSelect: 1,
+					options: []seedOption{
+						{name: "American Cheese", deltaCents: 0, available: true},
+						{name: "Aged Sharp Cheddar", deltaCents: 100, available: true},
+						{name: "No Cheese", deltaCents: -50, available: true},
+					},
+				},
+				{
+					name: "Burger Extras", minSelect: 0, maxSelect: 2,
+					options: []seedOption{
+						{name: "Thick-Cut Bacon", deltaCents: 250, available: true},
+						{name: "Pickled Jalapenos", deltaCents: 75, available: true},
+						{name: "Black Truffle Butter", deltaCents: 450, available: false},
+					},
+				},
+			},
+		},
+	}
+
+	for _, mi := range menuItems {
+		var existingItemID string
+		err := k.db.QueryRowContext(ctx, `SELECT id FROM fd_menu_items WHERE slug = ?`, mi.slug).Scan(&existingItemID)
+		if errors.Is(err, sql.ErrNoRows) {
+			itemID := "mi_" + uuid.NewString()
+			dpID := daypartIDBySlug[mi.daypartSlug]
+			if _, execErr := k.db.ExecContext(ctx, `
+INSERT INTO fd_menu_items (
+	id, slug, title, description, category, daypart_id, price_cents, currency, active, sort_order, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				itemID, mi.slug, mi.title, mi.description, mi.category, dpID,
+				mi.priceCents, defaultCurrency, true, mi.sortOrder, nowStr, nowStr,
+			); execErr != nil {
+				return fmt.Errorf("seeding menu item %s: %w", mi.slug, execErr)
+			}
+
+			for gi, grp := range mi.groups {
+				grpID := "mg_" + uuid.NewString()
+				if _, gErr := k.db.ExecContext(ctx, `
+INSERT INTO fd_modifier_groups (id, menu_item_id, name, min_select, max_select, sort_order, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+					grpID, itemID, grp.name, grp.minSelect, grp.maxSelect, gi+1, nowStr,
+				); gErr != nil {
+					return fmt.Errorf("seeding modifier group %s: %w", grp.name, gErr)
+				}
+				for oi, opt := range grp.options {
+					if _, oErr := k.db.ExecContext(ctx, `
+INSERT INTO fd_modifier_options (id, group_id, name, price_delta_cents, currency, available, sort_order, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+						"mo_"+uuid.NewString(), grpID, opt.name, opt.deltaCents, defaultCurrency, opt.available, oi+1, nowStr,
+					); oErr != nil {
+						return fmt.Errorf("seeding modifier option %s: %w", opt.name, oErr)
+					}
+				}
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+
+	// 4. Two local delivery zones: Inner Radius (Priority 10) + Extended Polygon (Priority 20).
+	type seedZone struct {
+		slug             string
+		name             string
+		priority         int
+		centerLat        float64
+		centerLng        float64
+		radiusMeters     float64
+		polygon          []dispatch.Point
+		deliveryFeeCents int64
+		minOrderCents    int64
+		extraETAMinutes  int
+	}
+
+	zones := []seedZone{
+		{
+			slug:             "inner-radius",
+			name:             "Inner Neighborhood (2.5 km)",
+			priority:         10,
+			centerLat:        37.7749,
+			centerLng:        -122.4194,
+			radiusMeters:     2500,
+			deliveryFeeCents: 399,
+			minOrderCents:    1500,
+			extraETAMinutes:  10,
+		},
+		{
+			slug:     "extended-polygon",
+			name:     "Extended Metro Polygon",
+			priority: 20,
+			polygon: []dispatch.Point{
+				{Lat: 37.73, Lng: -122.48},
+				{Lat: 37.73, Lng: -122.37},
+				{Lat: 37.82, Lng: -122.37},
+				{Lat: 37.82, Lng: -122.48},
+			},
+			deliveryFeeCents: 699,
+			minOrderCents:    2500,
+			extraETAMinutes:  20,
+		},
+	}
+
+	for _, z := range zones {
+		var existingZone string
+		err := k.db.QueryRowContext(ctx, `SELECT id FROM fd_delivery_zones WHERE slug = ?`, z.slug).Scan(&existingZone)
+		if errors.Is(err, sql.ErrNoRows) {
+			polyJSON := []byte("[]")
+			if len(z.polygon) > 0 {
+				var mErr error
+				polyJSON, mErr = json.Marshal(z.polygon)
+				if mErr != nil {
+					return mErr
+				}
+			}
+			if _, execErr := k.db.ExecContext(ctx, `
+INSERT INTO fd_delivery_zones (
+	id, slug, name, priority, center_lat, center_lng, radius_meters, polygon_json,
+	delivery_fee_cents, min_order_cents, currency, extra_eta_minutes, active, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				"dz_"+uuid.NewString(), z.slug, z.name, z.priority, z.centerLat, z.centerLng,
+				z.radiusMeters, string(polyJSON), z.deliveryFeeCents, z.minOrderCents,
+				defaultCurrency, z.extraETAMinutes, true, nowStr, nowStr,
+			); execErr != nil {
+				return fmt.Errorf("seeding delivery zone %s: %w", z.slug, execErr)
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}

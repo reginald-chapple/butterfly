@@ -1,0 +1,47 @@
+{{ define "order_tracker" }}
+<div class="bf-card bf-stack">
+  <div class="bf-row">
+    <div>
+      <strong>Status: {{ statusLabel .Data.Order.Status }}</strong>
+      <div class="bf-muted">Mode: {{ .Data.Order.OrderMode }} &middot; Quoted ETA: {{ .Data.Order.QuotedETAMinutes }} min</div>
+    </div>
+    <span class="bf-badge bf-badge-success">{{ .Data.Order.TotalDisplay }}</span>
+  </div>
+
+  <ol class="bf-stepper" aria-label="Order progress">
+    {{ range $st := .Data.Order.Stages }}
+      {{ $state := stageState $.Data.Order $st }}
+      <li class="bf-step{{ if eq $state "done" }} bf-step-done{{ else if eq $state "active" }} bf-step-active{{ end }}">
+        {{ statusLabel $st }}
+      </li>
+    {{ end }}
+  </ol>
+
+  <div>
+    <h3>Items</h3>
+    <ul class="bf-list">
+      {{ range .Data.Order.Items }}
+        <li class="bf-list-item">
+          <div>
+            <strong>{{ .TitleSnapshot }} &times; {{ .Quantity }}</strong>
+            {{ if .SelectedModifiers }}
+              <div class="bf-muted">
+                {{ range .SelectedModifiers }}{{ .OptionName }} &middot; {{ end }}
+              </div>
+            {{ end }}
+          </div>
+          <strong>{{ .LineTotalDisplay }}</strong>
+        </li>
+      {{ end }}
+    </ul>
+  </div>
+
+  <div class="bf-stack">
+    <div class="bf-row"><span>Subtotal</span><span>{{ .Data.Order.SubtotalDisplay }}</span></div>
+    <div class="bf-row"><span>Delivery Fee</span><span>{{ .Data.Order.DeliveryFeeDisplay }}</span></div>
+    <div class="bf-row"><span>Tax</span><span>{{ .Data.Order.TaxDisplay }}</span></div>
+    <div class="bf-row"><span>Tip</span><span>{{ .Data.Order.TipDisplay }}</span></div>
+    <div class="bf-row"><strong>Total Paid</strong><strong>{{ .Data.Order.TotalDisplay }}</strong></div>
+  </div>
+</div>
+{{ end }}

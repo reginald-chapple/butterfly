@@ -1,0 +1,20 @@
+{{ define "content" }}
+<div class="bf-container">
+  <div class="bf-row">
+    <div>
+      <h1>Order {{ .Data.Order.OrderNumber }}</h1>
+      <p class="bf-muted">Live updates stream automatically as the kitchen progresses your order.</p>
+    </div>
+    <a href="/orders" class="bf-btn bf-btn-secondary">All Orders</a>
+  </div>
+
+  <section id="order-tracker"
+           data-bf-sse-url="/realtime/events?topic=order:{{ .Data.Order.ID }}"
+           data-bf-sse-event="order.updated"
+           hx-get="/orders/{{ .Data.Order.ID }}/tracker"
+           hx-trigger="order.updated"
+           hx-swap="innerHTML">
+    {{ template "order_tracker" . }}
+  </section>
+</div>
+{{ end }}

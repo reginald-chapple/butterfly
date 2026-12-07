@@ -1,0 +1,58 @@
+{{ define "cart_panel" }}
+{{ if not .Data.Cart.Items }}
+  <div class="bf-card">
+    <p class="bf-muted">Your cart is empty.</p>
+    <a href="/" class="bf-btn">Browse Menu</a>
+  </div>
+{{ else }}
+  <div class="bf-card bf-stack">
+    <ul class="bf-list">
+      {{ range .Data.Cart.Items }}
+        <li class="bf-list-item">
+          <div>
+            <strong>{{ .Title }} &times; {{ .Quantity }}</strong>
+            {{ if .SelectedModifiers }}
+              <div class="bf-muted">
+                {{ range .SelectedModifiers }}
+                  <span>{{ .OptionName }}{{ if gt .PriceDelta.Amount 0 }} (+{{ .PriceDelta.Format }}){{ end }}</span> &middot;
+                {{ end }}
+              </div>
+            {{ end }}
+          </div>
+          <div class="bf-row">
+            <strong>{{ .LineTotalDisplay }}</strong>
+            <form method="post"
+                  action="/cart/items/{{ .ID }}/delete"
+                  hx-post="/cart/items/{{ .ID }}/delete"
+                  hx-target="#cart-panel-container"
+                  hx-swap="innerHTML">
+              {{ csrfField $.CSRFToken }}
+              <button type="submit" class="bf-btn bf-btn-secondary bf-btn-sm">Remove</button>
+            </form>
+          </div>
+        </li>
+      {{ end }}
+    </ul>
+
+    {{ if and (isDelivery .Data.Cart.OrderMode) (not .Data.Cart.Pricing.MeetsMinOrder) }}
+      <div class="bf-alert bf-alert-warning" role="alert">
+        Delivery minimum order is {{ .Data.Cart.Pricing.MinOrderDisplay }} (current subtotal: {{ .Data.Cart.Pricing.SubtotalDisplay }}).
+      </div>
+    {{ end }}
+
+    <div class="bf-stack">
+      <div class="bf-row"><span>Mode</span><strong>{{ .Data.Cart.OrderMode }}</strong></div>
+      <div class="bf-row"><span>Subtotal</span><strong>{{ .Data.Cart.Pricing.SubtotalDisplay }}</strong></div>
+      <div class="bf-row"><span>Delivery Fee</span><strong>{{ .Data.Cart.Pricing.DeliveryFeeDisplay }}</strong></div>
+      <div class="bf-row"><span>Estimated Tax</span><strong>{{ .Data.Cart.Pricing.TaxDisplay }}</strong></div>
+      <div class="bf-row"><span>Tip</span><strong>{{ .Data.Cart.Pricing.TipDisplay }}</strong></div>
+      <div class="bf-row"><strong>Total</strong><strong>{{ .Data.Cart.Pricing.TotalDisplay }}</strong></div>
+    </div>
+
+    <div class="bf-row">
+      <a href="/" class="bf-btn bf-btn-secondary">Add More Items</a>
+      <a href="/checkout" class="bf-btn">Proceed to Checkout</a>
+    </div>
+  </div>
+{{ end }}
+{{ end }}

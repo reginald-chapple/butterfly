@@ -1,0 +1,30 @@
+{{ define "content" }}
+<div class="bf-container">
+  <div class="bf-row">
+    <h1>My Orders</h1>
+    <a href="/" class="bf-btn">Order Again</a>
+  </div>
+
+  {{ if not .Data.Orders }}
+    <div class="bf-card">
+      <p class="bf-muted">You have not placed any orders yet.</p>
+      <a href="/" class="bf-btn">Browse Menu</a>
+    </div>
+  {{ else }}
+    <ul class="bf-list">
+      {{ range .Data.Orders }}
+        <li class="bf-list-item">
+          <div>
+            <strong><a href="/orders/{{ .ID }}">{{ .OrderNumber }}</a></strong>
+            <div class="bf-muted">{{ .OrderMode }} &middot; {{ .TotalDisplay }} &middot; ETA {{ .QuotedETAMinutes }} min</div>
+          </div>
+          <div class="bf-row">
+            <span class="bf-badge">{{ statusLabel .Status }}</span>
+            <a href="/orders/{{ .ID }}" class="bf-btn bf-btn-secondary bf-btn-sm">Live Tracker</a>
+          </div>
+        </li>
+      {{ end }}
+    </ul>
+  {{ end }}
+</div>
+{{ end }}

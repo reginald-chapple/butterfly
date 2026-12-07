@@ -1,0 +1,66 @@
+{{ define "mode_bar" }}
+<div class="bf-card">
+  {{ if .Data.Cart.KitchenPaused }}
+    <div class="bf-alert bf-alert-warning" role="alert">
+      Kitchen is currently paused due to high volume or manual override. New orders are temporarily unavailable.
+    </div>
+  {{ end }}
+
+  {{ if .Errors.Detail }}
+    <div class="bf-alert bf-alert-error" role="alert">{{ .Errors.Detail }}</div>
+  {{ end }}
+
+  <div class="bf-row">
+    <div class="bf-row">
+      <form method="post" action="/mode" hx-post="/mode" hx-target="#mode-bar-container" hx-swap="innerHTML">
+        {{ csrfField .CSRFToken }}
+        <input type="hidden" name="order_mode" value="pickup">
+        <button type="submit" class="bf-btn bf-btn-sm{{ if not (isPickup .Data.Cart.OrderMode) }} bf-btn-secondary{{ end }}">Pickup</button>
+      </form>
+      <form method="post" action="/mode" hx-post="/mode" hx-target="#mode-bar-container" hx-swap="innerHTML">
+        {{ csrfField .CSRFToken }}
+        <input type="hidden" name="order_mode" value="delivery">
+        <input type="hidden" name="lat" value="{{ if .Data.Cart.DeliveryPoint }}{{ .Data.Cart.DeliveryPoint.Lat }}{{ else }}37.7790{{ end }}">
+        <input type="hidden" name="lng" value="{{ if .Data.Cart.DeliveryPoint }}{{ .Data.Cart.DeliveryPoint.Lng }}{{ else }}-122.4194{{ end }}">
+        <button type="submit" class="bf-btn bf-btn-sm{{ if not (isDelivery .Data.Cart.OrderMode) }} bf-btn-secondary{{ end }}">Delivery</button>
+      </form>
+      <form method="post" action="/mode" hx-post="/mode" hx-target="#mode-bar-container" hx-swap="innerHTML">
+        {{ csrfField .CSRFToken }}
+        <input type="hidden" name="order_mode" value="dine_in">
+        <button type="submit" class="bf-btn bf-btn-sm{{ if not (isDineIn .Data.Cart.OrderMode) }} bf-btn-secondary{{ end }}">Dine-In</button>
+      </form>
+    </div>
+
+    <div class="bf-row">
+      {{ if .Data.Cart.ETA }}
+        <span class="bf-badge{{ if .Data.Cart.ETA.Throttled }} bf-badge-warning{{ else }} bf-badge-success{{ end }}">
+          ETA {{ .Data.Cart.ETA.TotalMinutes }} min{{ if .Data.Cart.ETA.Throttled }} (Busy){{ end }}
+        </span>
+      {{ end }}
+      {{ if .Data.Cart.MatchedZone }}
+        <span class="bf-badge">{{ .Data.Cart.MatchedZone.Name }} &middot; Fee {{ .Data.Cart.MatchedZone.DeliveryFeeDisplay }} &middot; Min {{ .Data.Cart.MatchedZone.MinOrderDisplay }}</span>
+      {{ end }}
+    </div>
+  </div>
+
+  {{ if isDelivery .Data.Cart.OrderMode }}
+    <form method="post" action="/mode" hx-post="/mode" hx-target="#mode-bar-container" hx-swap="innerHTML" class="bf-row">
+      {{ csrfField .CSRFToken }}
+      <input type="hidden" name="order_mode" value="delivery">
+      <div class="bf-field">
+        <label for="mode-line1">Delivery Street Address</label>
+        <input id="mode-line1" name="line1" type="text" class="bf-input" placeholder="123 Market St" value="{{ .Data.Cart.DeliveryAddress.Line1 }}">
+      </div>
+      <div class="bf-field">
+        <label for="mode-lat">Latitude</label>
+        <input id="mode-lat" name="lat" type="text" class="bf-input" value="{{ if .Data.Cart.DeliveryPoint }}{{ .Data.Cart.DeliveryPoint.Lat }}{{ else }}37.7790{{ end }}">
+      </div>
+      <div class="bf-field">
+        <label for="mode-lng">Longitude</label>
+        <input id="mode-lng" name="lng" type="text" class="bf-input" value="{{ if .Data.Cart.DeliveryPoint }}{{ .Data.Cart.DeliveryPoint.Lng }}{{ else }}-122.4194{{ end }}">
+      </div>
+      <button type="submit" class="bf-btn bf-btn-secondary bf-btn-sm">Check Zone</button>
+    </form>
+  {{ end }}
+</div>
+{{ end }}

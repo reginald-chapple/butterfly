@@ -1,0 +1,85 @@
+{{ define "kds_board" }}
+<div class="bf-stack">
+  {{ if .Errors.Detail }}
+    <div class="bf-alert bf-alert-error" role="alert">{{ .Errors.Detail }}</div>
+  {{ end }}
+
+  <div class="bf-card bf-row">
+    <div>
+      <strong>Active Kitchen Tickets: {{ .Data.Kitchen.ActiveTickets }}</strong>
+      <div class="bf-muted">
+        Base Prep: {{ .Data.Kitchen.BasePrepMinutes }}m &middot;
+        Threshold: {{ .Data.Kitchen.ActiveThreshold }} tickets (+{{ .Data.Kitchen.PenaltyMinutes }}m / {{ .Data.Kitchen.StepTickets }}) &middot;
+        Auto-Pause at {{ .Data.Kitchen.PauseAtActiveTickets }}
+      </div>
+    </div>
+
+    <div class="bf-row">
+      {{ if .Data.Kitchen.ManualPaused }}
+        <span class="bf-badge bf-badge-danger">KITCHEN PAUSED</span>
+        <form method="post" action="/kitchen/throttle" hx-post="/kitchen/throttle" hx-target="#kds-board" hx-swap="innerHTML">
+          {{ csrfField .CSRFToken }}
+          <input type="hidden" name="manual_paused" value="false">
+          <button type="submit" class="bf-btn bf-btn-sm">Resume Orders</button>
+        </form>
+      {{ else }}
+        <span class="bf-badge bf-badge-success">ACCEPTING ORDERS</span>
+        <form method="post" action="/kitchen/throttle" hx-post="/kitchen/throttle" hx-target="#kds-board" hx-swap="innerHTML">
+          {{ csrfField .CSRFToken }}
+          <input type="hidden" name="manual_paused" value="true">
+          <button type="submit" class="bf-btn bf-btn-danger bf-btn-sm">Pause Kitchen</button>
+        </form>
+      {{ end }}
+    </div>
+  </div>
+
+  <div class="bf-kds-grid">
+    {{ range $col := .Data.Columns }}
+      <section class="bf-card bf-stack">
+        <div class="bf-row">
+          <h2>{{ $col.Label }}</h2>
+          <span class="bf-badge">{{ len $col.Tickets }}</span>
+        </div>
+
+        {{ if not $col.Tickets }}
+          <p class="bf-muted">No tickets in {{ $col.Label }}.</p>
+        {{ else }}
+          {{ range $t := $col.Tickets }}
+            <article class="bf-card bf-stack">
+              <div class="bf-row">
+                <strong>{{ $t.OrderNumber }}</strong>
+                <span class="bf-badge">{{ $t.OrderMode }}</span>
+              </div>
+              <div class="bf-muted">
+                {{ if $t.CustomerName }}{{ $t.CustomerName }} &middot; {{ end }}ETA {{ $t.QuotedETAMinutes }}m
+              </div>
+              <ul class="bf-list">
+                {{ range $item := $t.Items }}
+                  <li>
+                    <strong>{{ $item.Quantity }}&times; {{ $item.TitleSnapshot }}</strong>
+                    {{ if $item.SelectedModifiers }}
+                      <div class="bf-muted">
+                        {{ range $item.SelectedModifiers }}{{ .OptionName }} &middot; {{ end }}
+                      </div>
+                    {{ end }}
+                  </li>
+                {{ end }}
+              </ul>
+              {{ if $t.NextStatus }}
+                <form method="post"
+                      action="/kitchen/tickets/{{ $t.ID }}/advance"
+                      hx-post="/kitchen/tickets/{{ $t.ID }}/advance"
+                      hx-target="#kds-board"
+                      hx-swap="innerHTML">
+                  {{ csrfField $.CSRFToken }}
+                  <button type="submit" class="bf-btn bf-btn-sm">{{ bumpLabel $t.NextStatus }}</button>
+                </form>
+              {{ end }}
+            </article>
+          {{ end }}
+        {{ end }}
+      </section>
+    {{ end }}
+  </div>
+</div>
+{{ end }}

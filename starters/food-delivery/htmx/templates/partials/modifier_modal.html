@@ -1,0 +1,102 @@
+{{ define "modifier_modal" }}
+<div class="bf-modal-panel" role="dialog" aria-label="Customize {{ .Data.Item.Title }}">
+  <div class="bf-row">
+    <div>
+      <h2>Customize {{ .Data.Item.Title }}</h2>
+      <p class="bf-muted">{{ .Data.Item.Description }}</p>
+    </div>
+    <button type="button" class="bf-btn bf-btn-secondary bf-btn-sm" hx-get="/menu/mode-bar" hx-target="#modifier-modal" hx-swap="delete">Close</button>
+  </div>
+
+  {{ if .Errors.Detail }}
+    <div class="bf-alert bf-alert-error" role="alert">{{ .Errors.Detail }}</div>
+  {{ end }}
+
+  <form method="post"
+        action="/cart/items"
+        hx-post="/cart/items"
+        hx-target="#modifier-modal"
+        hx-swap="innerHTML"
+        class="bf-stack">
+    {{ csrfField .CSRFToken }}
+    <input type="hidden" name="menu_item_id" value="{{ .Data.Item.ID }}">
+
+    {{ range $g := .Data.Item.ModifierGroups }}
+      <fieldset class="bf-card">
+        <legend>
+          <strong>{{ $g.Name }}</strong>
+          {{ if gt $g.MinSelect 0 }}
+            <span class="bf-badge bf-badge-warning">Required (min {{ $g.MinSelect }}{{ if gt $g.MaxSelect 0 }}, max {{ $g.MaxSelect }}{{ end }})</span>
+          {{ else }}
+            <span class="bf-badge">Optional{{ if gt $g.MaxSelect 0 }} (up to {{ $g.MaxSelect }}){{ end }}</span>
+          {{ end }}
+        </legend>
+
+        {{ $errKey := printf "modifiers.%s" $g.ID }}
+        {{ if hasError $.Errors $errKey }}
+          <div class="bf-field-error">{{ firstError $.Errors $errKey }}</div>
+        {{ end }}
+
+        <div class="bf-stack">
+          {{ range $o := $g.Options }}
+            <label class="bf-row">
+              <span>
+                {{ if and (eq $g.MinSelect 1) (eq $g.MaxSelect 1) }}
+                  <input type="radio"
+                         name="group_{{ $g.ID }}"
+                         value="{{ $o.ID }}"
+                         {{ if containsStr $.Data.SelectedIDs $o.ID }}checked{{ end }}
+                         {{ if not $o.Available }}disabled{{ end }}
+                         hx-post="/menu/{{ $.Data.Item.ID }}/price"
+                         hx-include="closest form"
+                         hx-target="#modal-price-preview"
+                         hx-swap="innerHTML">
+                {{ else }}
+                  <input type="checkbox"
+                         name="option_ids"
+                         value="{{ $o.ID }}"
+                         {{ if containsStr $.Data.SelectedIDs $o.ID }}checked{{ end }}
+                         {{ if not $o.Available }}disabled{{ end }}
+                         hx-post="/menu/{{ $.Data.Item.ID }}/price"
+                         hx-include="closest form"
+                         hx-target="#modal-price-preview"
+                         hx-swap="innerHTML">
+                {{ end }}
+                {{ $o.Name }}
+                {{ if not $o.Available }}<span class="bf-badge bf-badge-danger">Sold out</span>{{ end }}
+              </span>
+              <span class="bf-muted">
+                {{ if gt $o.PriceDeltaCents 0 }}+{{ $o.PriceDeltaDisplay }}{{ else if lt $o.PriceDeltaCents 0 }}{{ $o.PriceDeltaDisplay }}{{ else }}Included{{ end }}
+              </span>
+            </label>
+          {{ end }}
+        </div>
+      </fieldset>
+    {{ end }}
+
+    <div class="bf-row">
+      <div class="bf-field">
+        <label for="mod-qty">Quantity</label>
+        <input id="mod-qty"
+               name="quantity"
+               type="number"
+               min="1"
+               max="50"
+               value="{{ .Data.Quantity }}"
+               class="bf-input"
+               hx-post="/menu/{{ .Data.Item.ID }}/price"
+               hx-include="closest form"
+               hx-trigger="change, input delay:200ms"
+               hx-target="#modal-price-preview"
+               hx-swap="innerHTML">
+      </div>
+
+      <div id="modal-price-preview">
+        <strong>Unit: {{ .Data.UnitDisplay }} &middot; Line Total: {{ .Data.LineDisplay }}</strong>
+      </div>
+
+      <button type="submit" class="bf-btn">Add to Cart</button>
+    </div>
+  </form>
+</div>
+{{ end }}

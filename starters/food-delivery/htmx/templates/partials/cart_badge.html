@@ -1,0 +1,3 @@
+{{ define "cart_badge" }}
+{{ if gt .Data.Cart.ItemCount 0 }}<span class="bf-badge">{{ .Data.Cart.ItemCount }}</span>{{ end }}
+{{ end }}

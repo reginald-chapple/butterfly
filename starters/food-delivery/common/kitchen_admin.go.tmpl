@@ -1,0 +1,465 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"[[ .ButterflyModule ]]/admin"
+	"[[ .ButterflyModule ]]/api/pagination"
+	"[[ .ButterflyModule ]]/commerce/dispatch"
+	"[[ .ButterflyModule ]]/commerce/money"
+)
+
+// AdminCreateMenuItemInput is the payload for POST /admin/menu-items.
+type AdminCreateMenuItemInput struct {
+	Slug        string `json:"slug" validate:"required,min=1,max=120"`
+	Title       string `json:"title" validate:"required,min=1,max=160"`
+	Description string `json:"description" validate:"max=5000"`
+	Category    string `json:"category" validate:"required,min=1,max=80"`
+	DaypartID   string `json:"daypart_id" validate:"required"`
+	PriceCents  int64  `json:"price_cents" validate:"min=0"`
+	Currency    string `json:"currency,omitempty"`
+	Active      *bool  `json:"active,omitempty"`
+}
+
+// AdminUpdateMenuItemInput is the payload for PATCH /admin/menu-items/{id}.
+type AdminUpdateMenuItemInput struct {
+	Title       *string `json:"title,omitempty" validate:"omitempty,min=1,max=160"`
+	Description *string `json:"description,omitempty" validate:"omitempty,max=5000"`
+	Category    *string `json:"category,omitempty" validate:"omitempty,min=1,max=80"`
+	DaypartID   *string `json:"daypart_id,omitempty"`
+	PriceCents  *int64  `json:"price_cents,omitempty" validate:"omitempty,min=0"`
+	Active      *bool   `json:"active,omitempty"`
+}
+
+// AdminCreateDeliveryZoneInput is the payload for POST /admin/delivery-zones.
+type AdminCreateDeliveryZoneInput struct {
+	Slug             string           `json:"slug" validate:"required,min=1,max=120"`
+	Name             string           `json:"name" validate:"required,min=1,max=160"`
+	Priority         int              `json:"priority"`
+	CenterLat        float64          `json:"center_lat"`
+	CenterLng        float64          `json:"center_lng"`
+	RadiusMeters     float64          `json:"radius_meters"`
+	Polygon          []dispatch.Point `json:"polygon,omitempty"`
+	DeliveryFeeCents int64            `json:"delivery_fee_cents" validate:"min=0"`
+	MinOrderCents    int64            `json:"min_order_cents" validate:"min=0"`
+	Currency         string           `json:"currency,omitempty"`
+	ExtraETAMinutes  int              `json:"extra_eta_minutes" validate:"min=0"`
+	Active           *bool            `json:"active,omitempty"`
+}
+
+// AdminUpdateDeliveryZoneInput is the payload for PATCH /admin/delivery-zones/{id}.
+type AdminUpdateDeliveryZoneInput struct {
+	Name             *string `json:"name,omitempty" validate:"omitempty,min=1,max=160"`
+	Priority         *int    `json:"priority,omitempty"`
+	DeliveryFeeCents *int64  `json:"delivery_fee_cents,omitempty" validate:"omitempty,min=0"`
+	MinOrderCents    *int64  `json:"min_order_cents,omitempty" validate:"omitempty,min=0"`
+	ExtraETAMinutes  *int    `json:"extra_eta_minutes,omitempty" validate:"omitempty,min=0"`
+	Active           *bool   `json:"active,omitempty"`
+}
+
+// AdminUpdateOrderInput is the payload for PATCH /admin/orders/{id}.
+type AdminUpdateOrderInput struct {
+	Status *string `json:"status,omitempty" validate:"omitempty,oneof=received prepping ready out_for_delivery completed canceled"`
+}
+
+// RegisterAdmin exposes menu items, delivery zones, and orders through
+// Butterfly's headless /admin API.
+func (k *KitchenApp) RegisterAdmin(site *admin.Site) error {
+	if err := k.registerMenuItemsAdmin(site); err != nil {
+		return err
+	}
+	if err := k.registerDeliveryZonesAdmin(site); err != nil {
+		return err
+	}
+	return k.registerOrdersAdmin(site)
+}
+
+func (k *KitchenApp) registerMenuItemsAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[MenuItem, AdminCreateMenuItemInput, AdminUpdateMenuItemInput]{
+		Slug:           "menu-items",
+		Label:          "Menu Item",
+		PluralLabel:    "Menu Items",
+		App:            "food_delivery",
+		ListDisplay:    []string{"id", "slug", "title", "category", "price_cents", "active"},
+		SearchFields:   []string{"title", "slug", "category", "description"},
+		SortFields:     []string{"created_at", "title", "price_cents"},
+		DefaultSort:    "-created_at",
+		ReadOnlyFields: []string{"id", "created_at", "updated_at"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[MenuItem], error) {
+			var total int
+			if err := k.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM fd_menu_items`).Scan(&total); err != nil {
+				return pagination.OffsetPage[MenuItem]{}, err
+			}
+			rows, err := k.db.QueryContext(ctx, `
+SELECT id, slug, title, description, category, daypart_id, price_cents, currency, active, created_at, updated_at
+FROM fd_menu_items ORDER BY sort_order ASC, created_at DESC LIMIT ? OFFSET ?`, q.PageSize, q.Offset)
+			if err != nil {
+				return pagination.OffsetPage[MenuItem]{}, err
+			}
+			defer func() { _ = rows.Close() }()
+
+			items := []MenuItem{}
+			for rows.Next() {
+				mi, scanErr := scanMenuItem(rows)
+				if scanErr != nil {
+					return pagination.OffsetPage[MenuItem]{}, scanErr
+				}
+				items = append(items, mi)
+			}
+			if err := rows.Err(); err != nil {
+				return pagination.OffsetPage[MenuItem]{}, err
+			}
+			return pagination.NewOffsetPage(items, total, q.Page, q.PageSize), nil
+		},
+		Get: func(ctx context.Context, id string) (MenuItem, error) {
+			row := k.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, category, daypart_id, price_cents, currency, active, created_at, updated_at
+FROM fd_menu_items WHERE id = ?`, id)
+			mi, err := scanMenuItem(row)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return MenuItem{}, admin.ErrNotFound
+				}
+				return MenuItem{}, err
+			}
+			return mi, nil
+		},
+		Create: func(ctx context.Context, in AdminCreateMenuItemInput) (MenuItem, error) {
+			curCode := strings.ToUpper(strings.TrimSpace(in.Currency))
+			if curCode == "" {
+				curCode = defaultCurrency
+			}
+			if _, err := money.ParseCurrency(curCode); err != nil {
+				return MenuItem{}, fmt.Errorf("invalid currency %q: %w", curCode, err)
+			}
+			active := true
+			if in.Active != nil {
+				active = *in.Active
+			}
+			now := k.now()
+			nowStr := now.Format(fdTimeFormat)
+			mi := MenuItem{
+				ID:           "mi_" + uuid.NewString(),
+				Slug:         strings.ToLower(strings.TrimSpace(in.Slug)),
+				Title:        strings.TrimSpace(in.Title),
+				Description:  strings.TrimSpace(in.Description),
+				Category:     strings.TrimSpace(in.Category),
+				DaypartID:    strings.TrimSpace(in.DaypartID),
+				PriceCents:   in.PriceCents,
+				PriceDisplay: formatMoneyMinor(in.PriceCents, curCode),
+				Currency:     curCode,
+				Active:       active,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			}
+			if _, err := k.db.ExecContext(ctx, `
+INSERT INTO fd_menu_items (
+	id, slug, title, description, category, daypart_id, price_cents, currency, active, sort_order, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+				mi.ID, mi.Slug, mi.Title, mi.Description, mi.Category, mi.DaypartID,
+				mi.PriceCents, mi.Currency, mi.Active, nowStr, nowStr,
+			); err != nil {
+				return MenuItem{}, err
+			}
+			return mi, nil
+		},
+		Update: func(ctx context.Context, id string, in AdminUpdateMenuItemInput) (MenuItem, error) {
+			row := k.db.QueryRowContext(ctx, `
+SELECT id, slug, title, description, category, daypart_id, price_cents, currency, active, created_at, updated_at
+FROM fd_menu_items WHERE id = ?`, id)
+			mi, err := scanMenuItem(row)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return MenuItem{}, admin.ErrNotFound
+				}
+				return MenuItem{}, err
+			}
+			if in.Title != nil {
+				mi.Title = strings.TrimSpace(*in.Title)
+			}
+			if in.Description != nil {
+				mi.Description = strings.TrimSpace(*in.Description)
+			}
+			if in.Category != nil {
+				mi.Category = strings.TrimSpace(*in.Category)
+			}
+			if in.DaypartID != nil {
+				mi.DaypartID = strings.TrimSpace(*in.DaypartID)
+			}
+			if in.PriceCents != nil {
+				mi.PriceCents = *in.PriceCents
+			}
+			if in.Active != nil {
+				mi.Active = *in.Active
+			}
+			mi.UpdatedAt = k.now()
+			mi.PriceDisplay = formatMoneyMinor(mi.PriceCents, mi.Currency)
+			if _, err := k.db.ExecContext(ctx, `
+UPDATE fd_menu_items
+SET title = ?, description = ?, category = ?, daypart_id = ?, price_cents = ?, active = ?, updated_at = ?
+WHERE id = ?`,
+				mi.Title, mi.Description, mi.Category, mi.DaypartID, mi.PriceCents, mi.Active,
+				mi.UpdatedAt.Format(fdTimeFormat), mi.ID,
+			); err != nil {
+				return MenuItem{}, err
+			}
+			return mi, nil
+		},
+		Delete: func(ctx context.Context, id string) error {
+			res, err := k.db.ExecContext(ctx, `DELETE FROM fd_menu_items WHERE id = ?`, id)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return admin.ErrNotFound
+			}
+			return nil
+		},
+	})
+}
+
+func (k *KitchenApp) registerDeliveryZonesAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[DeliveryZoneView, AdminCreateDeliveryZoneInput, AdminUpdateDeliveryZoneInput]{
+		Slug:           "delivery-zones",
+		Label:          "Delivery Zone",
+		PluralLabel:    "Delivery Zones",
+		App:            "food_delivery",
+		ListDisplay:    []string{"id", "slug", "name", "priority", "delivery_fee_cents", "min_order_cents", "extra_eta_minutes", "active"},
+		SearchFields:   []string{"name", "slug"},
+		SortFields:     []string{"priority", "name", "created_at"},
+		DefaultSort:    "priority",
+		ReadOnlyFields: []string{"id", "created_at", "updated_at"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[DeliveryZoneView], error) {
+			var total int
+			if err := k.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM fd_delivery_zones`).Scan(&total); err != nil {
+				return pagination.OffsetPage[DeliveryZoneView]{}, err
+			}
+			rows, err := k.db.QueryContext(ctx, `
+SELECT id, slug, name, priority, center_lat, center_lng, radius_meters, polygon_json,
+	delivery_fee_cents, min_order_cents, currency, extra_eta_minutes, active, created_at, updated_at
+FROM fd_delivery_zones ORDER BY priority ASC, name ASC LIMIT ? OFFSET ?`, q.PageSize, q.Offset)
+			if err != nil {
+				return pagination.OffsetPage[DeliveryZoneView]{}, err
+			}
+			defer func() { _ = rows.Close() }()
+
+			items := []DeliveryZoneView{}
+			for rows.Next() {
+				z, scanErr := scanDeliveryZone(rows)
+				if scanErr != nil {
+					return pagination.OffsetPage[DeliveryZoneView]{}, scanErr
+				}
+				items = append(items, z)
+			}
+			if err := rows.Err(); err != nil {
+				return pagination.OffsetPage[DeliveryZoneView]{}, err
+			}
+			return pagination.NewOffsetPage(items, total, q.Page, q.PageSize), nil
+		},
+		Get: func(ctx context.Context, id string) (DeliveryZoneView, error) {
+			row := k.db.QueryRowContext(ctx, `
+SELECT id, slug, name, priority, center_lat, center_lng, radius_meters, polygon_json,
+	delivery_fee_cents, min_order_cents, currency, extra_eta_minutes, active, created_at, updated_at
+FROM fd_delivery_zones WHERE id = ?`, id)
+			z, err := scanDeliveryZone(row)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return DeliveryZoneView{}, admin.ErrNotFound
+				}
+				return DeliveryZoneView{}, err
+			}
+			return z, nil
+		},
+		Create: func(ctx context.Context, in AdminCreateDeliveryZoneInput) (DeliveryZoneView, error) {
+			curCode := strings.ToUpper(strings.TrimSpace(in.Currency))
+			if curCode == "" {
+				curCode = defaultCurrency
+			}
+			active := true
+			if in.Active != nil {
+				active = *in.Active
+			}
+			now := k.now()
+			zv := DeliveryZoneView{
+				ID:                 "dz_" + uuid.NewString(),
+				Slug:               strings.ToLower(strings.TrimSpace(in.Slug)),
+				Name:               strings.TrimSpace(in.Name),
+				Priority:           in.Priority,
+				Center:             dispatch.Point{Lat: in.CenterLat, Lng: in.CenterLng},
+				RadiusMeters:       in.RadiusMeters,
+				Polygon:            in.Polygon,
+				DeliveryFeeCents:   in.DeliveryFeeCents,
+				DeliveryFeeDisplay: formatMoneyMinor(in.DeliveryFeeCents, curCode),
+				MinOrderCents:      in.MinOrderCents,
+				MinOrderDisplay:    formatMoneyMinor(in.MinOrderCents, curCode),
+				Currency:           curCode,
+				ExtraETAMinutes:    in.ExtraETAMinutes,
+				Active:             active,
+				CreatedAt:          now,
+				UpdatedAt:          now,
+			}
+			dz, err := zv.ToDispatch()
+			if err != nil {
+				return DeliveryZoneView{}, err
+			}
+			if err := dz.Validate(); err != nil {
+				return DeliveryZoneView{}, err
+			}
+			polyJSON, err := json.Marshal(zv.Polygon)
+			if err != nil {
+				return DeliveryZoneView{}, err
+			}
+			if len(zv.Polygon) == 0 {
+				polyJSON = []byte("[]")
+			}
+			nowStr := now.Format(fdTimeFormat)
+			if _, err := k.db.ExecContext(ctx, `
+INSERT INTO fd_delivery_zones (
+	id, slug, name, priority, center_lat, center_lng, radius_meters, polygon_json,
+	delivery_fee_cents, min_order_cents, currency, extra_eta_minutes, active, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				zv.ID, zv.Slug, zv.Name, zv.Priority, zv.Center.Lat, zv.Center.Lng, zv.RadiusMeters,
+				string(polyJSON), zv.DeliveryFeeCents, zv.MinOrderCents, zv.Currency,
+				zv.ExtraETAMinutes, zv.Active, nowStr, nowStr,
+			); err != nil {
+				return DeliveryZoneView{}, err
+			}
+			return zv, nil
+		},
+		Update: func(ctx context.Context, id string, in AdminUpdateDeliveryZoneInput) (DeliveryZoneView, error) {
+			row := k.db.QueryRowContext(ctx, `
+SELECT id, slug, name, priority, center_lat, center_lng, radius_meters, polygon_json,
+	delivery_fee_cents, min_order_cents, currency, extra_eta_minutes, active, created_at, updated_at
+FROM fd_delivery_zones WHERE id = ?`, id)
+			zv, err := scanDeliveryZone(row)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return DeliveryZoneView{}, admin.ErrNotFound
+				}
+				return DeliveryZoneView{}, err
+			}
+			if in.Name != nil {
+				zv.Name = strings.TrimSpace(*in.Name)
+			}
+			if in.Priority != nil {
+				zv.Priority = *in.Priority
+			}
+			if in.DeliveryFeeCents != nil {
+				zv.DeliveryFeeCents = *in.DeliveryFeeCents
+			}
+			if in.MinOrderCents != nil {
+				zv.MinOrderCents = *in.MinOrderCents
+			}
+			if in.ExtraETAMinutes != nil {
+				zv.ExtraETAMinutes = *in.ExtraETAMinutes
+			}
+			if in.Active != nil {
+				zv.Active = *in.Active
+			}
+			zv.UpdatedAt = k.now()
+			zv.DeliveryFeeDisplay = formatMoneyMinor(zv.DeliveryFeeCents, zv.Currency)
+			zv.MinOrderDisplay = formatMoneyMinor(zv.MinOrderCents, zv.Currency)
+			if _, err := k.db.ExecContext(ctx, `
+UPDATE fd_delivery_zones
+SET name = ?, priority = ?, delivery_fee_cents = ?, min_order_cents = ?, extra_eta_minutes = ?, active = ?, updated_at = ?
+WHERE id = ?`,
+				zv.Name, zv.Priority, zv.DeliveryFeeCents, zv.MinOrderCents, zv.ExtraETAMinutes, zv.Active,
+				zv.UpdatedAt.Format(fdTimeFormat), zv.ID,
+			); err != nil {
+				return DeliveryZoneView{}, err
+			}
+			return zv, nil
+		},
+		Delete: func(ctx context.Context, id string) error {
+			res, err := k.db.ExecContext(ctx, `DELETE FROM fd_delivery_zones WHERE id = ?`, id)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return admin.ErrNotFound
+			}
+			return nil
+		},
+	})
+}
+
+func (k *KitchenApp) registerOrdersAdmin(site *admin.Site) error {
+	return admin.Register(site, &admin.ModelResource[Order, struct{}, AdminUpdateOrderInput]{
+		Slug:           "orders",
+		Label:          "Order",
+		PluralLabel:    "Orders",
+		App:            "food_delivery",
+		ListDisplay:    []string{"id", "order_number", "customer_email", "order_mode", "status", "payment_status", "total_cents", "created_at"},
+		SearchFields:   []string{"order_number", "customer_email", "customer_name"},
+		SortFields:     []string{"created_at", "status", "total_cents"},
+		DefaultSort:    "-created_at",
+		ReadOnlyFields: []string{"id", "order_number", "owner_id", "subtotal_cents", "total_cents", "created_at"},
+		List: func(ctx context.Context, q admin.ListQuery) (pagination.OffsetPage[Order], error) {
+			var total int
+			if err := k.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM fd_orders`).Scan(&total); err != nil {
+				return pagination.OffsetPage[Order]{}, err
+			}
+			rows, err := k.db.QueryContext(ctx, `
+SELECT id FROM fd_orders ORDER BY created_at DESC LIMIT ? OFFSET ?`, q.PageSize, q.Offset)
+			if err != nil {
+				return pagination.OffsetPage[Order]{}, err
+			}
+			var ids []string
+			for rows.Next() {
+				var id string
+				if scanErr := rows.Scan(&id); scanErr != nil {
+					_ = rows.Close()
+					return pagination.OffsetPage[Order]{}, scanErr
+				}
+				ids = append(ids, id)
+			}
+			if err := rows.Close(); err != nil {
+				return pagination.OffsetPage[Order]{}, err
+			}
+			items := make([]Order, 0, len(ids))
+			for _, id := range ids {
+				ord, err := k.getOrderByID(ctx, id)
+				if err != nil {
+					return pagination.OffsetPage[Order]{}, err
+				}
+				items = append(items, ord)
+			}
+			return pagination.NewOffsetPage(items, total, q.Page, q.PageSize), nil
+		},
+		Get: func(ctx context.Context, id string) (Order, error) {
+			ord, err := k.getOrderByID(ctx, id)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Order{}, admin.ErrNotFound
+				}
+				return Order{}, err
+			}
+			return ord, nil
+		},
+		Update: func(ctx context.Context, id string, in AdminUpdateOrderInput) (Order, error) {
+			if in.Status == nil {
+				ord, err := k.getOrderByID(ctx, id)
+				if errors.Is(err, sql.ErrNoRows) {
+					return Order{}, admin.ErrNotFound
+				}
+				return ord, err
+			}
+			return k.AdvanceTicket(ctx, id, dispatch.TicketStatus(strings.TrimSpace(*in.Status)))
+		},
+	})
+}

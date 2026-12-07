@@ -1,0 +1,11 @@
+{{ define "content" }}
+<div class="bf-container">
+  <div class="bf-row">
+    <h1>Your Cart</h1>
+    <a href="/" class="bf-btn bf-btn-secondary">Back to Menu</a>
+  </div>
+  <section id="cart-panel-container">
+    {{ template "cart_panel" . }}
+  </section>
+</div>
+{{ end }}

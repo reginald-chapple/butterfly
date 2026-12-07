@@ -1,0 +1,287 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/web/htmx"
+)
+
+func loginBrowserCookies(t *testing.T, env *testKitchenEnv, email, password string) (*http.Cookie, *http.Cookie) {
+	t.Helper()
+	form := url.Values{
+		"email":    {email},
+		"password": {password},
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	env.ta.Router().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusSeeOther, rec.Code)
+
+	defCfg := session.DefaultConfig()
+	var sessCookie, csrfCookie *http.Cookie
+	for _, ck := range rec.Result().Cookies() {
+		switch ck.Name {
+		case defCfg.CookieName:
+			sessCookie = ck
+		case defCfg.CSRFCookieName:
+			csrfCookie = ck
+		}
+	}
+	require.NotNil(t, sessCookie)
+	require.NotNil(t, csrfCookie)
+	return sessCookie, csrfCookie
+}
+
+func TestHTMXStorefrontCustomizerCheckoutCSRFXSSAndLiveKDS(t *testing.T) {
+	t.Parallel()
+
+	// 12:00 EDT (16:00 UTC) so Lunch + All-Day items are active.
+	env := newTestKitchenApp(t, time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC))
+
+	// 1. Storefront home renders seeded menu items, embedded HTMX, and strict CSP.
+	homeRec := httptest.NewRecorder()
+	env.ta.Router().ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusOK, homeRec.Code)
+	assert.Contains(t, homeRec.Body.String(), "House Double Smash Burger")
+	assert.Contains(t, homeRec.Body.String(), "/static/htmx.min.js")
+	assert.Contains(t, homeRec.Body.String(), "/static/butterfly-htmx.js")
+	csp := homeRec.Header().Get("Content-Security-Policy")
+	assert.Contains(t, csp, "script-src 'self'")
+	assert.Contains(t, csp, "frame-ancestors 'none'")
+
+	// XSS auto-escaping check on search filter.
+	xssRec := httptest.NewRecorder()
+	xssReq := httptest.NewRequest(http.MethodGet, "/?q=%3Cscript%3Ealert(1)%3C/script%3E", nil)
+	xssReq.Header.Set(htmx.HeaderHXRequest, "true")
+	env.ta.Router().ServeHTTP(xssRec, xssReq)
+	assert.Equal(t, http.StatusOK, xssRec.Code)
+	assert.NotContains(t, xssRec.Body.String(), "<script>alert(1)</script>")
+
+	// 2. Sign in as demo diner via browser cookies.
+	dinerSess, dinerCSRF := loginBrowserCookies(t, env, seedDinerEmail, seedDinerPassword)
+
+	// 3. Mode switcher: outside-zone delivery returns 422; valid Inner Radius delivery returns 200 + HX-Trigger.
+	badZoneRec := httptest.NewRecorder()
+	badZoneReq := httptest.NewRequest(http.MethodPost, "/mode", strings.NewReader(url.Values{
+		"order_mode": {"delivery"},
+		"lat":        {"37.9500"},
+		"lng":        {"-122.4194"},
+	}.Encode()))
+	badZoneReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badZoneReq.Header.Set(htmx.HeaderHXRequest, "true")
+	badZoneReq.Header.Set("X-CSRF-Token", dinerCSRF.Value)
+	badZoneReq.AddCookie(dinerSess)
+	badZoneReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(badZoneRec, badZoneReq)
+	assert.Equal(t, http.StatusUnprocessableEntity, badZoneRec.Code)
+	assert.Contains(t, badZoneRec.Body.String(), "outside")
+
+	goodZoneRec := httptest.NewRecorder()
+	goodZoneReq := httptest.NewRequest(http.MethodPost, "/mode", strings.NewReader(url.Values{
+		"order_mode": {"delivery"},
+		"line1":      {"123 Market St"},
+		"lat":        {"37.7790"},
+		"lng":        {"-122.4194"},
+	}.Encode()))
+	goodZoneReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	goodZoneReq.Header.Set(htmx.HeaderHXRequest, "true")
+	goodZoneReq.Header.Set("X-CSRF-Token", dinerCSRF.Value)
+	goodZoneReq.AddCookie(dinerSess)
+	goodZoneReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(goodZoneRec, goodZoneReq)
+	assert.Equal(t, http.StatusOK, goodZoneRec.Code)
+	assert.Contains(t, goodZoneRec.Body.String(), "Inner Neighborhood")
+	assert.Contains(t, goodZoneRec.Header().Get(htmx.HeaderHXTriggerResp), "mode:updated")
+
+	// 4. Modifier customizer modal + live price calculation + CSRF enforcement on cart add.
+	burger, err := env.kitchen.GetMenuItem(t.Context(), "house-smash-burger")
+	require.NoError(t, err)
+	cheddar := findOptionByName(t, burger, "Aged Sharp Cheddar")
+	bacon := findOptionByName(t, burger, "Thick-Cut Bacon")
+
+	modalRec := httptest.NewRecorder()
+	modalReq := httptest.NewRequest(http.MethodGet, "/menu/"+burger.ID+"/customize", nil)
+	modalReq.Header.Set(htmx.HeaderHXRequest, "true")
+	modalReq.AddCookie(dinerSess)
+	modalReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(modalRec, modalReq)
+	assert.Equal(t, http.StatusOK, modalRec.Code)
+	assert.Contains(t, modalRec.Body.String(), "Cheese Selection")
+
+	priceRec := httptest.NewRecorder()
+	priceReq := httptest.NewRequest(http.MethodPost, "/menu/"+burger.ID+"/price", strings.NewReader(url.Values{
+		"quantity":   {"2"},
+		"option_ids": {cheddar.ID, bacon.ID},
+	}.Encode()))
+	priceReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	priceReq.Header.Set(htmx.HeaderHXRequest, "true")
+	priceReq.Header.Set("X-CSRF-Token", dinerCSRF.Value)
+	priceReq.AddCookie(dinerSess)
+	priceReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(priceRec, priceReq)
+	assert.Equal(t, http.StatusOK, priceRec.Code)
+	assert.Contains(t, priceRec.Body.String(), "$38.00")
+
+	// Missing CSRF token on POST /cart/items must return 403 Forbidden.
+	noCSRFRec := httptest.NewRecorder()
+	noCSRFReq := httptest.NewRequest(http.MethodPost, "/cart/items", strings.NewReader(url.Values{
+		"menu_item_id": {burger.ID},
+		"quantity":     {"1"},
+		"option_ids":   {cheddar.ID},
+	}.Encode()))
+	noCSRFReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	noCSRFReq.AddCookie(dinerSess)
+	noCSRFReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(noCSRFRec, noCSRFReq)
+	assert.Equal(t, http.StatusForbidden, noCSRFRec.Code)
+
+	// Valid POST /cart/items with CSRF adds item and triggers cart:updated.
+	addRec := httptest.NewRecorder()
+	addReq := httptest.NewRequest(http.MethodPost, "/cart/items", strings.NewReader(url.Values{
+		"menu_item_id": {burger.ID},
+		"quantity":     {"1"},
+		"option_ids":   {cheddar.ID},
+	}.Encode()))
+	addReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addReq.Header.Set(htmx.HeaderHXRequest, "true")
+	addReq.Header.Set("X-CSRF-Token", dinerCSRF.Value)
+	addReq.AddCookie(dinerSess)
+	addReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(addRec, addReq)
+	assert.Equal(t, http.StatusOK, addRec.Code)
+	assert.Contains(t, addRec.Header().Get(htmx.HeaderHXTriggerResp), "cart:updated")
+
+	// 5. Tipping checkout: preset 20% tip, declined card -> 422, approved card -> HX-Redirect to /orders/{id}.
+	tipRec := httptest.NewRecorder()
+	tipReq := httptest.NewRequest(http.MethodPost, "/checkout/tip", strings.NewReader(url.Values{
+		"tip_bps": {"2000"},
+	}.Encode()))
+	tipReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tipReq.Header.Set(htmx.HeaderHXRequest, "true")
+	tipReq.Header.Set("X-CSRF-Token", dinerCSRF.Value)
+	tipReq.AddCookie(dinerSess)
+	tipReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(tipRec, tipReq)
+	assert.Equal(t, http.StatusOK, tipRec.Code)
+	assert.Contains(t, tipRec.Body.String(), "$3.30") // 20% of $16.50
+
+	declineRec := httptest.NewRecorder()
+	declineReq := httptest.NewRequest(http.MethodPost, "/checkout", strings.NewReader(url.Values{
+		"email":         {seedDinerEmail},
+		"order_mode":    {"delivery"},
+		"line1":         {"123 Market St"},
+		"lat":           {"37.7790"},
+		"lng":           {"-122.4194"},
+		"payment_token": {payments.DevTokenDecline},
+	}.Encode()))
+	declineReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	declineReq.Header.Set(htmx.HeaderHXRequest, "true")
+	declineReq.Header.Set("X-CSRF-Token", dinerCSRF.Value)
+	declineReq.AddCookie(dinerSess)
+	declineReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(declineRec, declineReq)
+	assert.Equal(t, http.StatusUnprocessableEntity, declineRec.Code)
+	assert.Contains(t, declineRec.Body.String(), "declined")
+
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodPost, "/checkout", strings.NewReader(url.Values{
+		"email":         {seedDinerEmail},
+		"customer_name": {"Alex Diner"},
+		"order_mode":    {"delivery"},
+		"line1":         {"123 Market St"},
+		"lat":           {"37.7790"},
+		"lng":           {"-122.4194"},
+		"payment_token": {payments.DevTokenOK},
+	}.Encode()))
+	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	okReq.Header.Set(htmx.HeaderHXRequest, "true")
+	okReq.Header.Set("X-CSRF-Token", dinerCSRF.Value)
+	okReq.AddCookie(dinerSess)
+	okReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(okRec, okReq)
+	assert.Equal(t, http.StatusOK, okRec.Code)
+	orderURL := okRec.Header().Get(htmx.HeaderHXRedirect)
+	require.True(t, strings.HasPrefix(orderURL, "/orders/"), "expected HX-Redirect to /orders/{id}, got %q", orderURL)
+	orderID := strings.TrimPrefix(orderURL, "/orders/")
+
+	// 6. Live Customer Order Tracker mounts native SSE listener on order:<id>.
+	trackerPageRec := httptest.NewRecorder()
+	trackerPageReq := httptest.NewRequest(http.MethodGet, orderURL, nil)
+	trackerPageReq.AddCookie(dinerSess)
+	trackerPageReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(trackerPageRec, trackerPageReq)
+	assert.Equal(t, http.StatusOK, trackerPageRec.Code)
+	assert.Contains(t, trackerPageRec.Body.String(), `data-bf-sse-url="/realtime/events?topic=order:`+orderID+`"`)
+	assert.Contains(t, trackerPageRec.Body.String(), "Status: Received")
+
+	// 7. KDS RBAC: diner gets 403 on /kitchen; kitchen staff gets 200, bumps ticket, and toggles pause.
+	dinerKDSRec := httptest.NewRecorder()
+	dinerKDSReq := httptest.NewRequest(http.MethodGet, "/kitchen", nil)
+	dinerKDSReq.AddCookie(dinerSess)
+	dinerKDSReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(dinerKDSRec, dinerKDSReq)
+	assert.Equal(t, http.StatusForbidden, dinerKDSRec.Code)
+
+	kitchenSess, kitchenCSRF := loginBrowserCookies(t, env, seedKitchenEmail, seedKitchenPassword)
+	kdsRec := httptest.NewRecorder()
+	kdsReq := httptest.NewRequest(http.MethodGet, "/kitchen", nil)
+	kdsReq.AddCookie(kitchenSess)
+	kdsReq.AddCookie(kitchenCSRF)
+	env.ta.Router().ServeHTTP(kdsRec, kdsReq)
+	assert.Equal(t, http.StatusOK, kdsRec.Code)
+	assert.Contains(t, kdsRec.Body.String(), `data-bf-sse-url="/realtime/events?topic=kds:tickets"`)
+	assert.Contains(t, kdsRec.Body.String(), "Start Prep")
+
+	// KDS bump without CSRF must fail with 403.
+	bumpNoCSRFRec := httptest.NewRecorder()
+	bumpNoCSRFReq := httptest.NewRequest(http.MethodPost, "/kitchen/tickets/"+orderID+"/advance", nil)
+	bumpNoCSRFReq.AddCookie(kitchenSess)
+	bumpNoCSRFReq.AddCookie(kitchenCSRF)
+	env.ta.Router().ServeHTTP(bumpNoCSRFRec, bumpNoCSRFReq)
+	assert.Equal(t, http.StatusForbidden, bumpNoCSRFRec.Code)
+
+	// KDS bump with CSRF advances received -> prepping and updates customer's tracker partial.
+	bumpRec := httptest.NewRecorder()
+	bumpReq := httptest.NewRequest(http.MethodPost, "/kitchen/tickets/"+orderID+"/advance", nil)
+	bumpReq.Header.Set(htmx.HeaderHXRequest, "true")
+	bumpReq.Header.Set("X-CSRF-Token", kitchenCSRF.Value)
+	bumpReq.AddCookie(kitchenSess)
+	bumpReq.AddCookie(kitchenCSRF)
+	env.ta.Router().ServeHTTP(bumpRec, bumpReq)
+	assert.Equal(t, http.StatusOK, bumpRec.Code)
+	assert.Contains(t, bumpRec.Body.String(), "Mark Ready")
+
+	trackerPartialRec := httptest.NewRecorder()
+	trackerPartialReq := httptest.NewRequest(http.MethodGet, "/orders/"+orderID+"/tracker", nil)
+	trackerPartialReq.Header.Set(htmx.HeaderHXRequest, "true")
+	trackerPartialReq.AddCookie(dinerSess)
+	trackerPartialReq.AddCookie(dinerCSRF)
+	env.ta.Router().ServeHTTP(trackerPartialRec, trackerPartialReq)
+	assert.Equal(t, http.StatusOK, trackerPartialRec.Code)
+	assert.Contains(t, trackerPartialRec.Body.String(), "Status: Prepping")
+
+	// Kitchen pause toggle via /kitchen/throttle.
+	pauseRec := httptest.NewRecorder()
+	pauseReq := httptest.NewRequest(http.MethodPost, "/kitchen/throttle", strings.NewReader(url.Values{
+		"manual_paused": {"true"},
+	}.Encode()))
+	pauseReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	pauseReq.Header.Set(htmx.HeaderHXRequest, "true")
+	pauseReq.Header.Set("X-CSRF-Token", kitchenCSRF.Value)
+	pauseReq.AddCookie(kitchenSess)
+	pauseReq.AddCookie(kitchenCSRF)
+	env.ta.Router().ServeHTTP(pauseRec, pauseReq)
+	assert.Equal(t, http.StatusOK, pauseRec.Code)
+	assert.Contains(t, pauseRec.Body.String(), "KITCHEN PAUSED")
+}

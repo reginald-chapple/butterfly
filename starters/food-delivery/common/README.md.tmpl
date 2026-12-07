@@ -1,0 +1,25 @@
+# [[ .Title ]]
+
+Level 3 **Food & Local Delivery** application generated with [Butterfly](https://butterfly.dev) (`--starter food-delivery --template [[ .Template ]]`).
+
+## Features
+
+- **Menu Dayparts & Customizable Modifiers (`commerce/dispatch`)**: Breakfast, Lunch, Dinner, and All-Day availability windows with next-available labels, plus server-authoritative modifier group validation (`MinSelect`/`MaxSelect`, availability, deduplication) and exact minor-unit pricing via `commerce/money`.
+- **Delivery Zones & Modes**: Delivery (Haversine radius + polygon geofencing with min-order and fee enforcement), Pickup, and Dine-In order modes.
+- **Kitchen Load Throttling & Live KDS**: Dynamic ETA scaling under rush load, saturation/manual kitchen pause, atomic pacing holds (`commerce/holds`), and mode-aware Kitchen Display System (KDS) state transitions.
+- **Auth-Aware Real-Time SSE (`realtime/`)**: Live `kds.ticket.created` and `order.updated` streaming on `/realtime/events` with strict topic authorization (`kds:tickets` for `kitchen.manage` staff; `order:<id>` for the order owner or kitchen staff).
+- **Headless OpenAPI 3.1 + Payments**: Typed `/api/v1/*` JSON endpoints, zero-config `DevGateway` locally (`StripeGateway` in production guarded by `commerce.E001`), idempotent webhooks, and `/admin` resources.
+
+## Quickstart
+
+```bash
+go run . migrate
+go run . seed
+go run . serve
+```
+
+### Demo Accounts (created by `seed`)
+
+- **Diner:** `diner@example.com` / `butterfly-diner-pass`
+- **Kitchen Staff (`kitchen.manage`):** `kitchen@example.com` / `butterfly-kitchen-pass`
+- **Admin (Superuser):** `admin@example.com` / `butterfly-admin-pass`

@@ -1,0 +1,42 @@
+{{ define "menu_grid" }}
+{{ if not .Data.Items }}
+  <div class="bf-card">
+    <p class="bf-muted">No menu items match "{{ .Data.Query }}".</p>
+  </div>
+{{ else }}
+  <div class="bf-grid">
+    {{ range .Data.Items }}
+      <article class="bf-card bf-stack">
+        <div class="bf-row">
+          <span class="bf-badge">{{ .Category }}</span>
+          {{ if .AvailableNow }}
+            <span class="bf-badge bf-badge-success">{{ .DaypartName }}</span>
+          {{ else }}
+            <span class="bf-badge bf-badge-warning">{{ .NextAvailableLabel }}</span>
+          {{ end }}
+        </div>
+        <div>
+          <h3>{{ .Title }}</h3>
+          <p class="bf-muted">{{ .Description }}</p>
+        </div>
+        <div class="bf-row">
+          <strong>{{ .PriceDisplay }}</strong>
+          {{ if .AvailableNow }}
+            <button type="button"
+                    class="bf-btn bf-btn-sm"
+                    hx-get="/menu/{{ .ID }}/customize"
+                    hx-target="#modifier-modal"
+                    hx-swap="innerHTML">
+              Customize &amp; Add
+            </button>
+          {{ else }}
+            <button type="button" class="bf-btn bf-btn-secondary bf-btn-sm" disabled>
+              Unavailable Now
+            </button>
+          {{ end }}
+        </div>
+      </article>
+    {{ end }}
+  </div>
+{{ end }}
+{{ end }}

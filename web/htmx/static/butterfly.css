@@ -285,3 +285,79 @@ a:hover {
 .htmx-request.htmx-indicator {
   opacity: 1;
 }
+
+.bf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 1rem;
+}
+
+.bf-kds-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.bf-stepper {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0;
+}
+
+.bf-step {
+  flex: 1 1 120px;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--bf-radius);
+  border: 1px solid var(--bf-border);
+  background: var(--bf-bg);
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-align: center;
+  color: var(--bf-muted);
+}
+
+.bf-step-done {
+  background: var(--bf-success-bg);
+  border-color: #bbf7d0;
+  color: var(--bf-success);
+}
+
+.bf-step-active {
+  background: #eff6ff;
+  border-color: var(--bf-primary);
+  color: var(--bf-primary);
+}
+
+.bf-badge-warning {
+  background: var(--bf-warning-bg);
+  color: var(--bf-warning);
+}
+
+.bf-badge-success {
+  background: var(--bf-success-bg);
+  color: var(--bf-success);
+}
+
+.bf-badge-danger {
+  background: var(--bf-danger-bg);
+  color: var(--bf-danger);
+}
+
+.bf-alert-warning {
+  background: var(--bf-warning-bg);
+  color: var(--bf-warning);
+  border-color: #fde68a;
+}
+
+.bf-modal-panel {
+  border: 2px solid var(--bf-primary);
+  background: var(--bf-surface);
+  border-radius: var(--bf-radius);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16);
+  padding: 1.5rem;
+  margin-bottom: 1.5rem;
+}

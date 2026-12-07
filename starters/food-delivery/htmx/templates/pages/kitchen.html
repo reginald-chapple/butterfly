@@ -1,0 +1,20 @@
+{{ define "content" }}
+<div class="bf-container">
+  <div class="bf-row">
+    <div>
+      <h1>Kitchen Display System (KDS)</h1>
+      <p class="bf-muted">Real-time ticket board powered by Butterfly SSE. Bumping any ticket updates the customer's tracker live.</p>
+    </div>
+    <a href="/" class="bf-btn bf-btn-secondary">Storefront</a>
+  </div>
+
+  <section id="kds-board"
+           data-bf-sse-url="/realtime/events?topic=kds:tickets"
+           data-bf-sse-event="kds.ticket.created,order.updated,kitchen.throttle.updated"
+           hx-get="/kitchen/board"
+           hx-trigger="kds.ticket.created, order.updated, kitchen.throttle.updated"
+           hx-swap="innerHTML">
+    {{ template "kds_board" . }}
+  </section>
+</div>
+{{ end }}

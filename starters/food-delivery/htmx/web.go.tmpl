@@ -1,0 +1,892 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+
+	"[[ .ButterflyModule ]]/api"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/perm"
+	"[[ .ButterflyModule ]]/auth/session"
+	"[[ .ButterflyModule ]]/commerce/dispatch"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/web/htmx"
+)
+
+//go:embed templates
+var embeddedTemplates embed.FS
+
+type homePageData struct {
+	Query    string
+	Dayparts []DaypartView
+	Items    []MenuItem
+	Cart     CartView
+	Kitchen  KitchenSettings
+	Zones    []DeliveryZoneView
+}
+
+type modeBarData struct {
+	Cart    CartView
+	Kitchen KitchenSettings
+	Zones   []DeliveryZoneView
+}
+
+type modifierModalData struct {
+	Item        MenuItem
+	Quantity    int64
+	SelectedIDs []string
+	UnitDisplay string
+	LineDisplay string
+}
+
+type modalPriceData struct {
+	UnitDisplay string
+	LineDisplay string
+	ErrorText   string
+}
+
+type cartPageData struct {
+	Cart CartView
+}
+
+type checkoutPageData struct {
+	Cart         CartView
+	Email        string
+	CustomerName string
+	Notes        string
+	PaymentToken string
+	IsDevGateway bool
+}
+
+type ordersPageData struct {
+	Orders []Order
+}
+
+type orderDetailPageData struct {
+	Order Order
+}
+
+type kdsStageColumn struct {
+	Status  dispatch.TicketStatus
+	Label   string
+	Tickets []Order
+}
+
+type kdsBoardData struct {
+	Kitchen KitchenSettings
+	Columns []kdsStageColumn
+}
+
+type authFormData struct {
+	Email string
+	Next  string
+}
+
+func (k *KitchenApp) registerWebRoutes(r *api.Router) error {
+	if err := htmx.MountStatic(r, "/static"); err != nil {
+		return err
+	}
+
+	tmplFS, err := fs.Sub(embeddedTemplates, "templates")
+	if err != nil {
+		return err
+	}
+	renderer, err := htmx.NewRenderer(tmplFS, htmx.WithFuncs(template.FuncMap{
+		"containsStr": func(list []string, target string) bool {
+			return slices.Contains(list, target)
+		},
+		"statusLabel": statusLabel,
+		"bumpLabel":   bumpLabel,
+		"stageState":  stageState,
+		"isDelivery":  func(m dispatch.OrderMode) bool { return m == dispatch.ModeDelivery },
+		"isPickup":    func(m dispatch.OrderMode) bool { return m == dispatch.ModePickup },
+		"isDineIn":    func(m dispatch.OrderMode) bool { return m == dispatch.ModeDineIn },
+		"dollarsFromCents": func(c *int64) string {
+			if c == nil {
+				return ""
+			}
+			return fmt.Sprintf("%.2f", float64(*c)/100.0)
+		},
+	}))
+	if err != nil {
+		return err
+	}
+
+	web := r.Group("", htmx.SecurityHeaders(), k.guestCartMiddleware()).ExcludeOpenAPI()
+
+	// 1. Menu & Mode Switcher (/)
+	if err := web.HandleFunc(http.MethodGet, "/", func(w http.ResponseWriter, req *http.Request) {
+		query := strings.TrimSpace(req.URL.Query().Get("q"))
+		items, dayparts, err := k.ListMenu(req.Context(), query, false)
+		if err != nil {
+			http.Error(w, "failed to load menu", http.StatusInternalServerError)
+			return
+		}
+		cart, err := k.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		if err != nil {
+			http.Error(w, "failed to load cart", http.StatusInternalServerError)
+			return
+		}
+		settings, err := k.GetKitchenSettings(req.Context())
+		if err != nil {
+			http.Error(w, "failed to load kitchen status", http.StatusInternalServerError)
+			return
+		}
+		zones, _ := k.ListDeliveryZones(req.Context())
+
+		pd := htmx.NewPageData(req, "Menu", homePageData{
+			Query:    query,
+			Dayparts: dayparts,
+			Items:    items,
+			Cart:     cart,
+			Kitchen:  settings,
+			Zones:    zones,
+		})
+		if htmx.IsHTMX(req) {
+			_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/menu_grid.html", "menu_grid", pd)
+			return
+		}
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/home.html", pd)
+	}, api.WithName("web.home")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodGet, "/menu/mode-bar", func(w http.ResponseWriter, req *http.Request) {
+		cart, err := k.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		if err != nil {
+			http.Error(w, "failed to load cart", http.StatusInternalServerError)
+			return
+		}
+		settings, _ := k.GetKitchenSettings(req.Context())
+		zones, _ := k.ListDeliveryZones(req.Context())
+		pd := htmx.NewPageData(req, "Mode", modeBarData{Cart: cart, Kitchen: settings, Zones: zones})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/mode_bar.html", "mode_bar", pd)
+	}, api.WithName("web.mode_bar")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/mode", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		in := UpdateCartModeInput{
+			OrderMode: strings.TrimSpace(req.PostForm.Get("order_mode")),
+		}
+		if line1 := strings.TrimSpace(req.PostForm.Get("line1")); line1 != "" {
+			in.DeliveryAddress = &DeliveryAddress{
+				Line1:      line1,
+				City:       strings.TrimSpace(req.PostForm.Get("city")),
+				State:      strings.TrimSpace(req.PostForm.Get("state")),
+				PostalCode: strings.TrimSpace(req.PostForm.Get("postal_code")),
+			}
+		}
+		if latStr := strings.TrimSpace(req.PostForm.Get("lat")); latStr != "" {
+			if lat, err := strconv.ParseFloat(latStr, 64); err == nil {
+				in.Lat = &lat
+			}
+		}
+		if lngStr := strings.TrimSpace(req.PostForm.Get("lng")); lngStr != "" {
+			if lng, err := strconv.ParseFloat(lngStr, 64); err == nil {
+				in.Lng = &lng
+			}
+		}
+
+		cart, err := k.UpdateCartMode(req.Context(), cartActorFromContext(req.Context()), in)
+		settings, _ := k.GetKitchenSettings(req.Context())
+		zones, _ := k.ListDeliveryZones(req.Context())
+		if err != nil {
+			curCart, _ := k.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+			pd := htmx.NewPageData(req, "Mode", modeBarData{Cart: curCart, Kitchen: settings, Zones: zones})
+			pd.Errors = htmx.ExtractFormErrors(err)
+			_ = renderer.RenderPartial(w, req, http.StatusUnprocessableEntity, "partials/mode_bar.html", "mode_bar", pd)
+			return
+		}
+
+		_ = htmx.SetTriggerDetail(w, map[string]any{
+			"mode:updated": true,
+			"cart:updated": true,
+			"toast": map[string]string{
+				"level":   "success",
+				"message": "Order mode updated to " + string(cart.OrderMode),
+			},
+		})
+		pd := htmx.NewPageData(req, "Mode", modeBarData{Cart: cart, Kitchen: settings, Zones: zones})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/mode_bar.html", "mode_bar", pd)
+	}, api.WithName("web.mode.update")); err != nil {
+		return err
+	}
+
+	// 2. Modifier Customizer Modal (/menu/{id}/customize + live price calc)
+	if err := web.HandleFunc(http.MethodGet, "/menu/{id}/customize", func(w http.ResponseWriter, req *http.Request) {
+		item, err := k.GetMenuItem(req.Context(), req.PathValue("id"))
+		if err != nil {
+			http.NotFound(w, req)
+			return
+		}
+		var defaultSelected []string
+		for _, g := range item.ModifierGroups {
+			if g.MinSelect > 0 {
+				picked := 0
+				for _, o := range g.Options {
+					if o.Available && picked < g.MinSelect {
+						defaultSelected = append(defaultSelected, o.ID)
+						picked++
+					}
+				}
+			}
+		}
+		unitDisp := item.PriceDisplay
+		lineDisp := item.PriceDisplay
+		if priced, pErr := priceMenuItemSelection(item, 1, defaultSelected); pErr == nil {
+			unitDisp = priced.UnitTotal.Format()
+			lineDisp = priced.LineTotal.Format()
+		}
+
+		pd := htmx.NewPageData(req, "Customize "+item.Title, modifierModalData{
+			Item:        item,
+			Quantity:    1,
+			SelectedIDs: defaultSelected,
+			UnitDisplay: unitDisp,
+			LineDisplay: lineDisp,
+		})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/modifier_modal.html", "modifier_modal", pd)
+	}, api.WithName("web.menu.customize")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/menu/{id}/price", func(w http.ResponseWriter, req *http.Request) {
+		item, err := k.GetMenuItem(req.Context(), req.PathValue("id"))
+		if err != nil {
+			http.NotFound(w, req)
+			return
+		}
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		qty := parseQuantityForm(req.PostForm.Get("quantity"), 1)
+		selected := collectSelectedOptionIDs(req)
+
+		data := modalPriceData{
+			UnitDisplay: item.PriceDisplay,
+			LineDisplay: item.PriceDisplay,
+		}
+		priced, pErr := priceMenuItemSelection(item, qty, selected)
+		if pErr != nil {
+			fe := htmx.ExtractFormErrors(pErr)
+			data.ErrorText = fe.Detail
+		} else {
+			data.UnitDisplay = priced.UnitTotal.Format()
+			data.LineDisplay = priced.LineTotal.Format()
+		}
+		pd := htmx.NewPageData(req, "Price", data)
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/modal_price.html", "modal_price", pd)
+	}, api.WithName("web.menu.price")); err != nil {
+		return err
+	}
+
+	// 3. Cart Drawer & Badge (/cart, /cart/badge, /cart/items, /cart/items/{id}/delete)
+	if err := web.HandleFunc(http.MethodGet, "/cart/badge", func(w http.ResponseWriter, req *http.Request) {
+		cart, _ := k.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		pd := htmx.NewPageData(req, "Cart", cartPageData{Cart: cart})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/cart_badge.html", "cart_badge", pd)
+	}, api.WithName("web.cart.badge")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodGet, "/cart", func(w http.ResponseWriter, req *http.Request) {
+		cart, err := k.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		if err != nil {
+			http.Error(w, "failed to load cart", http.StatusInternalServerError)
+			return
+		}
+		pd := htmx.NewPageData(req, "Your Cart", cartPageData{Cart: cart})
+		if htmx.IsHTMX(req) {
+			_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/cart_panel.html", "cart_panel", pd)
+			return
+		}
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/cart.html", pd)
+	}, api.WithName("web.cart.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/cart/items", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		itemID := strings.TrimSpace(req.PostForm.Get("menu_item_id"))
+		qty := parseQuantityForm(req.PostForm.Get("quantity"), 1)
+		selected := collectSelectedOptionIDs(req)
+
+		_, err := k.AddCartItem(req.Context(), cartActorFromContext(req.Context()), itemID, qty, selected)
+		if err != nil {
+			item, _ := k.GetMenuItem(req.Context(), itemID)
+			pd := htmx.NewPageData(req, "Customize "+item.Title, modifierModalData{
+				Item:        item,
+				Quantity:    qty,
+				SelectedIDs: selected,
+				UnitDisplay: item.PriceDisplay,
+				LineDisplay: item.PriceDisplay,
+			})
+			pd.Errors = htmx.ExtractFormErrors(err)
+			_ = renderer.RenderPartial(w, req, http.StatusUnprocessableEntity, "partials/modifier_modal.html", "modifier_modal", pd)
+			return
+		}
+
+		_ = htmx.SetTriggerDetail(w, map[string]any{
+			"cart:updated": true,
+			"toast": map[string]string{
+				"level":   "success",
+				"message": "Added to your order",
+			},
+		})
+		if htmx.IsHTMX(req) {
+			w.Header().Set("Content-Type", htmx.ContentTypeHTML)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(""))
+			return
+		}
+		htmx.Redirect(w, req, "/cart")
+	}, api.WithName("web.cart.items.add")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/cart/items/{id}/delete", func(w http.ResponseWriter, req *http.Request) {
+		cart, err := k.RemoveCartItem(req.Context(), cartActorFromContext(req.Context()), req.PathValue("id"))
+		if err != nil {
+			cart, _ = k.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		}
+		_ = htmx.SetTriggerDetail(w, map[string]any{
+			"cart:updated": true,
+			"toast": map[string]string{
+				"level":   "info",
+				"message": "Removed item from cart",
+			},
+		})
+		if htmx.IsHTMX(req) {
+			pd := htmx.NewPageData(req, "Your Cart", cartPageData{Cart: cart})
+			_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/cart_panel.html", "cart_panel", pd)
+			return
+		}
+		htmx.Redirect(w, req, "/cart")
+	}, api.WithName("web.cart.items.delete")); err != nil {
+		return err
+	}
+
+	// 4. Tipping & Checkout (/checkout, /checkout/tip)
+	if err := web.HandleFunc(http.MethodGet, "/checkout", func(w http.ResponseWriter, req *http.Request) {
+		cart, err := k.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		if err != nil {
+			http.Error(w, "failed to load checkout", http.StatusInternalServerError)
+			return
+		}
+		email := ""
+		if id, ok := session.IdentityFromContext(req.Context()); ok && id != nil {
+			email = id.PrimaryEmail()
+		}
+		pd := htmx.NewPageData(req, "Checkout", checkoutPageData{
+			Cart:         cart,
+			Email:        email,
+			PaymentToken: payments.DevTokenOK,
+			IsDevGateway: k.gateway.Name() == payments.DevProviderName,
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/checkout.html", pd)
+	}, api.WithName("web.checkout.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/checkout/tip", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		curCart, err := k.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+		if err != nil {
+			http.Error(w, "failed to load cart", http.StatusInternalServerError)
+			return
+		}
+		in := UpdateCartModeInput{
+			OrderMode: string(curCart.OrderMode),
+		}
+		if rawFixed := strings.TrimSpace(req.PostForm.Get("fixed_tip_dollars")); rawFixed != "" {
+			if dollars, pErr := strconv.ParseFloat(rawFixed, 64); pErr == nil && dollars >= 0 {
+				cents := int64(dollars*100 + 0.5)
+				in.FixedTipCents = &cents
+			} else {
+				neg := int64(-1)
+				in.FixedTipCents = &neg
+			}
+		} else if rawBps := strings.TrimSpace(req.PostForm.Get("tip_bps")); rawBps != "" {
+			if bps, pErr := strconv.ParseInt(rawBps, 10, 64); pErr == nil {
+				in.TipBps = &bps
+			}
+		}
+
+		updated, err := k.UpdateCartMode(req.Context(), cartActorFromContext(req.Context()), in)
+		email := strings.TrimSpace(req.PostForm.Get("email"))
+		if email == "" {
+			if id, ok := session.IdentityFromContext(req.Context()); ok && id != nil {
+				email = id.PrimaryEmail()
+			}
+		}
+		if err != nil {
+			pd := htmx.NewPageData(req, "Checkout", checkoutPageData{
+				Cart:         curCart,
+				Email:        email,
+				CustomerName: strings.TrimSpace(req.PostForm.Get("customer_name")),
+				Notes:        strings.TrimSpace(req.PostForm.Get("notes")),
+				PaymentToken: payments.DevTokenOK,
+				IsDevGateway: k.gateway.Name() == payments.DevProviderName,
+			})
+			pd.Errors = htmx.ExtractFormErrors(err)
+			_ = renderer.RenderPartial(w, req, http.StatusUnprocessableEntity, "partials/checkout_form.html", "checkout_form", pd)
+			return
+		}
+
+		pd := htmx.NewPageData(req, "Checkout", checkoutPageData{
+			Cart:         updated,
+			Email:        email,
+			CustomerName: strings.TrimSpace(req.PostForm.Get("customer_name")),
+			Notes:        strings.TrimSpace(req.PostForm.Get("notes")),
+			PaymentToken: payments.DevTokenOK,
+			IsDevGateway: k.gateway.Name() == payments.DevProviderName,
+		})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/checkout_form.html", "checkout_form", pd)
+	}, api.WithName("web.checkout.tip")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/checkout", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		in := CheckoutInput{
+			Email:        strings.TrimSpace(req.PostForm.Get("email")),
+			CustomerName: strings.TrimSpace(req.PostForm.Get("customer_name")),
+			OrderMode:    strings.TrimSpace(req.PostForm.Get("order_mode")),
+			PaymentToken: strings.TrimSpace(req.PostForm.Get("payment_token")),
+			Notes:        strings.TrimSpace(req.PostForm.Get("notes")),
+		}
+		if line1 := strings.TrimSpace(req.PostForm.Get("line1")); line1 != "" {
+			in.DeliveryAddress = &DeliveryAddress{
+				Line1:        line1,
+				City:         strings.TrimSpace(req.PostForm.Get("city")),
+				State:        strings.TrimSpace(req.PostForm.Get("state")),
+				PostalCode:   strings.TrimSpace(req.PostForm.Get("postal_code")),
+				Instructions: strings.TrimSpace(req.PostForm.Get("instructions")),
+			}
+		}
+		if latStr := strings.TrimSpace(req.PostForm.Get("lat")); latStr != "" {
+			if lat, err := strconv.ParseFloat(latStr, 64); err == nil {
+				in.Lat = &lat
+			}
+		}
+		if lngStr := strings.TrimSpace(req.PostForm.Get("lng")); lngStr != "" {
+			if lng, err := strconv.ParseFloat(lngStr, 64); err == nil {
+				in.Lng = &lng
+			}
+		}
+
+		res, err := k.Checkout(req.Context(), cartActorFromContext(req.Context()), in)
+		if err != nil {
+			cart, _ := k.GetCartView(req.Context(), cartActorFromContext(req.Context()))
+			pd := htmx.NewPageData(req, "Checkout", checkoutPageData{
+				Cart:         cart,
+				Email:        in.Email,
+				CustomerName: in.CustomerName,
+				Notes:        in.Notes,
+				PaymentToken: in.PaymentToken,
+				IsDevGateway: k.gateway.Name() == payments.DevProviderName,
+			})
+			pd.Errors = htmx.ExtractFormErrors(err)
+			status := http.StatusUnprocessableEntity
+			if pd.Errors.Status >= 400 && pd.Errors.Status < 500 {
+				status = pd.Errors.Status
+			}
+			if htmx.IsHTMX(req) {
+				_ = renderer.RenderPartial(w, req, status, "partials/checkout_form.html", "checkout_form", pd)
+				return
+			}
+			_ = renderer.RenderPage(w, req, status, "pages/checkout.html", pd)
+			return
+		}
+
+		htmx.Redirect(w, req, "/orders/"+res.Order.ID)
+	}, api.WithName("web.checkout.submit")); err != nil {
+		return err
+	}
+
+	// 5. Auth Pages (Login / Register automatically merge guest cart!)
+	if err := web.HandleFunc(http.MethodGet, "/login", func(w http.ResponseWriter, req *http.Request) {
+		if _, ok := session.IdentityFromContext(req.Context()); ok {
+			htmx.Redirect(w, req, "/")
+			return
+		}
+		pd := htmx.NewPageData(req, "Sign in", authFormData{
+			Next: htmx.SafeRedirectTarget(req.URL.Query().Get("next"), "/"),
+		})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/login.html", pd)
+	}, api.WithName("web.login.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/login", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		email := strings.TrimSpace(req.PostForm.Get("email"))
+		password := req.PostForm.Get("password")
+		next := htmx.SafeRedirectTarget(req.PostForm.Get("next"), "/")
+
+		res, err := k.flows.Login(req.Context(), email, password, false, session.IssueOptions{
+			UserAgent: req.UserAgent(),
+		})
+		if err != nil {
+			pd := htmx.NewPageData(req, "Sign in", authFormData{Email: email, Next: next})
+			pd.Errors = htmx.FormErrors{
+				Detail: "Invalid email or password.",
+				Status: http.StatusUnprocessableEntity,
+			}
+			_ = renderer.RenderPage(w, req, http.StatusUnprocessableEntity, "pages/login.html", pd)
+			return
+		}
+
+		if actor := cartActorFromContext(req.Context()); actor.guestTokenHash != "" {
+			_ = k.MergeGuestCart(req.Context(), res.Identity.ID, actor.guestTokenHash)
+			k.clearGuestCartCookie(w)
+		}
+		k.sessions.SetBrowserCookies(w, res.Session)
+		htmx.Redirect(w, req, next)
+	}, api.WithName("web.login.submit")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodGet, "/register", func(w http.ResponseWriter, req *http.Request) {
+		if _, ok := session.IdentityFromContext(req.Context()); ok {
+			htmx.Redirect(w, req, "/")
+			return
+		}
+		pd := htmx.NewPageData(req, "Create account", authFormData{})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/register.html", pd)
+	}, api.WithName("web.register.page")); err != nil {
+		return err
+	}
+
+	if err := web.HandleFunc(http.MethodPost, "/register", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		email := strings.TrimSpace(req.PostForm.Get("email"))
+		password := req.PostForm.Get("password")
+
+		res, err := k.flows.Register(req.Context(), email, password, nil, false, session.IssueOptions{
+			UserAgent: req.UserAgent(),
+		})
+		if err != nil {
+			pd := htmx.NewPageData(req, "Create account", authFormData{Email: email})
+			switch {
+			case errors.Is(err, identity.ErrDuplicateIdentifier):
+				pd.Errors = htmx.FormErrors{
+					Detail: "An account with that email already exists.",
+					Status: http.StatusUnprocessableEntity,
+					Fields: map[string][]string{"email": {"already registered"}},
+				}
+			case errors.Is(err, flow.ErrWeakPassword):
+				pd.Errors = htmx.FormErrors{
+					Detail: "Please choose a stronger password (at least 8 characters).",
+					Status: http.StatusUnprocessableEntity,
+					Fields: map[string][]string{"password": {"must be at least 8 characters"}},
+				}
+			default:
+				pd.Errors = htmx.FormErrors{
+					Detail: "Please provide a valid email and password.",
+					Status: http.StatusUnprocessableEntity,
+				}
+			}
+			_ = renderer.RenderPage(w, req, http.StatusUnprocessableEntity, "pages/register.html", pd)
+			return
+		}
+
+		if actor := cartActorFromContext(req.Context()); actor.guestTokenHash != "" {
+			_ = k.MergeGuestCart(req.Context(), res.Identity.ID, actor.guestTokenHash)
+			k.clearGuestCartCookie(w)
+		}
+		k.sessions.SetBrowserCookies(w, res.Session)
+		htmx.Redirect(w, req, "/")
+	}, api.WithName("web.register.submit")); err != nil {
+		return err
+	}
+
+	// 6. Authenticated Customer Routes (Orders + Live SSE Order Tracker)
+	authed := web.Group("", htmx.RequireAuth("/login"))
+
+	if err := authed.HandleFunc(http.MethodPost, "/logout", func(w http.ResponseWriter, req *http.Request) {
+		if sess, ok := session.SessionFromContext(req.Context()); ok && sess != nil && sess.ID != "" {
+			_ = k.sessions.Revoke(req.Context(), sess.ID)
+		}
+		k.sessions.ClearBrowserCookies(w)
+		htmx.Redirect(w, req, "/")
+	}, api.WithName("web.logout")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodGet, "/orders", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		orders, err := k.ListOrdersForOwner(req.Context(), actor.ID)
+		if err != nil {
+			http.Error(w, "failed to load orders", http.StatusInternalServerError)
+			return
+		}
+		pd := htmx.NewPageData(req, "My Orders", ordersPageData{Orders: orders})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/orders.html", pd)
+	}, api.WithName("web.orders.index")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodGet, "/orders/{id}", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		ord, err := k.GetOrderForActor(req.Context(), actor, req.PathValue("id"))
+		if err != nil {
+			writeWebOrderError(w, req, err)
+			return
+		}
+		pd := htmx.NewPageData(req, "Order "+ord.OrderNumber, orderDetailPageData{Order: ord})
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/order_detail.html", pd)
+	}, api.WithName("web.orders.detail")); err != nil {
+		return err
+	}
+
+	if err := authed.HandleFunc(http.MethodGet, "/orders/{id}/tracker", func(w http.ResponseWriter, req *http.Request) {
+		actor, _ := session.IdentityFromContext(req.Context())
+		ord, err := k.GetOrderForActor(req.Context(), actor, req.PathValue("id"))
+		if err != nil {
+			writeWebOrderError(w, req, err)
+			return
+		}
+		pd := htmx.NewPageData(req, "Order "+ord.OrderNumber, orderDetailPageData{Order: ord})
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/order_tracker.html", "order_tracker", pd)
+	}, api.WithName("web.orders.tracker")); err != nil {
+		return err
+	}
+
+	// 7. Kitchen Display System (/kitchen) guarded by perm.Require("kitchen.manage")
+	kds := authed.Group("/kitchen", perm.Require(k.perms, permKitchenManage))
+
+	if err := kds.HandleFunc(http.MethodGet, "", func(w http.ResponseWriter, req *http.Request) {
+		board, err := k.buildKDSBoardData(req.Context())
+		if err != nil {
+			http.Error(w, "failed to load KDS", http.StatusInternalServerError)
+			return
+		}
+		pd := htmx.NewPageData(req, "Kitchen Display System", board)
+		_ = renderer.RenderPage(w, req, http.StatusOK, "pages/kitchen.html", pd)
+	}, api.WithName("web.kitchen.page")); err != nil {
+		return err
+	}
+
+	if err := kds.HandleFunc(http.MethodGet, "/board", func(w http.ResponseWriter, req *http.Request) {
+		board, err := k.buildKDSBoardData(req.Context())
+		if err != nil {
+			http.Error(w, "failed to load KDS board", http.StatusInternalServerError)
+			return
+		}
+		pd := htmx.NewPageData(req, "KDS Board", board)
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/kds_board.html", "kds_board", pd)
+	}, api.WithName("web.kitchen.board")); err != nil {
+		return err
+	}
+
+	if err := kds.HandleFunc(http.MethodPost, "/tickets/{id}/advance", func(w http.ResponseWriter, req *http.Request) {
+		_ = req.ParseForm()
+		targetStatus := dispatch.TicketStatus(strings.TrimSpace(req.PostForm.Get("status")))
+		ord, err := k.AdvanceTicket(req.Context(), req.PathValue("id"), targetStatus)
+		board, _ := k.buildKDSBoardData(req.Context())
+		pd := htmx.NewPageData(req, "KDS Board", board)
+		if err != nil {
+			pd.Errors = htmx.ExtractFormErrors(err)
+			_ = renderer.RenderPartial(w, req, http.StatusUnprocessableEntity, "partials/kds_board.html", "kds_board", pd)
+			return
+		}
+		htmx.SetToast(w, "success", fmt.Sprintf("%s -> %s", ord.OrderNumber, statusLabel(ord.Status)))
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/kds_board.html", "kds_board", pd)
+	}, api.WithName("web.kitchen.tickets.advance")); err != nil {
+		return err
+	}
+
+	if err := kds.HandleFunc(http.MethodPost, "/throttle", func(w http.ResponseWriter, req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			http.Error(w, "invalid form submission", http.StatusBadRequest)
+			return
+		}
+		var in UpdateThrottleInput
+		if raw := strings.TrimSpace(req.PostForm.Get("manual_paused")); raw != "" {
+			paused := raw == "true" || raw == "1" || raw == "on"
+			in.ManualPaused = &paused
+		}
+		if raw := strings.TrimSpace(req.PostForm.Get("base_prep_minutes")); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil {
+				in.BasePrepMinutes = &v
+			}
+		}
+		if raw := strings.TrimSpace(req.PostForm.Get("active_threshold")); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil {
+				in.ActiveThreshold = &v
+			}
+		}
+
+		updated, err := k.UpdateThrottle(req.Context(), in)
+		board, _ := k.buildKDSBoardData(req.Context())
+		pd := htmx.NewPageData(req, "KDS Board", board)
+		if err != nil {
+			pd.Errors = htmx.ExtractFormErrors(err)
+			_ = renderer.RenderPartial(w, req, http.StatusUnprocessableEntity, "partials/kds_board.html", "kds_board", pd)
+			return
+		}
+		msg := "Kitchen accepting orders"
+		if updated.ManualPaused {
+			msg = "Kitchen paused — new orders temporarily blocked"
+		}
+		htmx.SetToast(w, "info", msg)
+		_ = renderer.RenderPartial(w, req, http.StatusOK, "partials/kds_board.html", "kds_board", pd)
+	}, api.WithName("web.kitchen.throttle")); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (k *KitchenApp) buildKDSBoardData(ctx context.Context) (kdsBoardData, error) {
+	tickets, err := k.ListActiveTickets(ctx, false)
+	if err != nil {
+		return kdsBoardData{}, err
+	}
+	settings, err := k.GetKitchenSettings(ctx)
+	if err != nil {
+		return kdsBoardData{}, err
+	}
+
+	cols := []kdsStageColumn{
+		{Status: dispatch.StatusReceived, Label: "Received"},
+		{Status: dispatch.StatusPrepping, Label: "Prepping"},
+		{Status: dispatch.StatusReady, Label: "Ready"},
+		{Status: dispatch.StatusOutForDelivery, Label: "Out for Delivery"},
+	}
+	for _, t := range tickets {
+		for i := range cols {
+			if cols[i].Status == t.Status {
+				cols[i].Tickets = append(cols[i].Tickets, t)
+				break
+			}
+		}
+	}
+	return kdsBoardData{
+		Kitchen: settings,
+		Columns: cols,
+	}, nil
+}
+
+func statusLabel(s dispatch.TicketStatus) string {
+	switch s {
+	case dispatch.StatusReceived:
+		return "Received"
+	case dispatch.StatusPrepping:
+		return "Prepping"
+	case dispatch.StatusReady:
+		return "Ready"
+	case dispatch.StatusOutForDelivery:
+		return "Out for Delivery"
+	case dispatch.StatusCompleted:
+		return "Completed"
+	case dispatch.StatusCanceled:
+		return "Canceled"
+	default:
+		return string(s)
+	}
+}
+
+func bumpLabel(next dispatch.TicketStatus) string {
+	switch next {
+	case dispatch.StatusPrepping:
+		return "Start Prep"
+	case dispatch.StatusReady:
+		return "Mark Ready"
+	case dispatch.StatusOutForDelivery:
+		return "Out for Delivery"
+	case dispatch.StatusCompleted:
+		return "Mark Completed"
+	default:
+		return "Advance"
+	}
+}
+
+func stageState(order Order, stage dispatch.TicketStatus) string {
+	if order.Status == dispatch.StatusCanceled {
+		return "pending"
+	}
+	curIdx := slices.Index(order.Stages, order.Status)
+	stageIdx := slices.Index(order.Stages, stage)
+	if curIdx < 0 || stageIdx < 0 {
+		return "pending"
+	}
+	if stageIdx < curIdx {
+		return "done"
+	}
+	if stageIdx == curIdx {
+		if order.Status == dispatch.StatusCompleted {
+			return "done"
+		}
+		return "active"
+	}
+	return "pending"
+}
+
+func parseQuantityForm(raw string, fallback int64) int64 {
+	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	return v
+}
+
+func collectSelectedOptionIDs(req *http.Request) []string {
+	var out []string
+	for key, vals := range req.PostForm {
+		if key == "option_ids" || strings.HasPrefix(key, "group_") {
+			for _, v := range vals {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func writeWebOrderError(w http.ResponseWriter, r *http.Request, err error) {
+	var prob *api.Problem
+	if errors.As(err, &prob) && prob != nil {
+		if prob.Status == http.StatusForbidden {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if prob.Status == http.StatusNotFound {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	http.Error(w, "failed to load order", http.StatusInternalServerError)
+}

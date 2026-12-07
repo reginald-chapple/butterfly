@@ -1,0 +1,610 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"[[ .ButterflyModule ]]/app"
+	"[[ .ButterflyModule ]]/auth"
+	"[[ .ButterflyModule ]]/auth/flow"
+	"[[ .ButterflyModule ]]/auth/hash"
+	"[[ .ButterflyModule ]]/auth/identity"
+	"[[ .ButterflyModule ]]/auth/perm"
+	"[[ .ButterflyModule ]]/checks"
+	"[[ .ButterflyModule ]]/commerce/dispatch"
+	"[[ .ButterflyModule ]]/commerce/payments"
+	"[[ .ButterflyModule ]]/config"
+	"[[ .ButterflyModule ]]/mail"
+	"[[ .ButterflyModule ]]/tasks"
+	"[[ .ButterflyModule ]]/testkit"
+)
+
+type testKitchenEnv struct {
+	ta      *testkit.TestApp
+	kitchen *KitchenApp
+	devGW   *payments.DevGateway
+	mailMem *mail.MemoryBackend
+	taskMgr *tasks.Manager
+	clockMu *sync.Mutex
+	now     *time.Time
+}
+
+func (e *testKitchenEnv) setNow(t time.Time) {
+	e.clockMu.Lock()
+	*e.now = t.UTC()
+	e.clockMu.Unlock()
+}
+
+func newTestKitchenApp(t *testing.T, baseNow time.Time, extraOpts ...testkit.Option) *testKitchenEnv {
+	t.Helper()
+
+	if baseNow.IsZero() {
+		// Monday 2026-06-01 12:30 UTC = 08:30 EDT (Breakfast + All-Day active).
+		baseNow = time.Date(2026, 6, 1, 12, 30, 0, 0, time.UTC)
+	}
+	var clockMu sync.Mutex
+	curNow := baseNow.UTC()
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	devGW, err := payments.NewDevGateway(payments.WithDevWebhookSecret("test-fd-dev-webhook-secret-32bytes"))
+	require.NoError(t, err)
+
+	mailMem := mail.NewMemoryBackend()
+	kitchenApp := NewKitchenApp(WithGateway(devGW), WithClock(clock))
+
+	opts := []testkit.Option{
+		testkit.WithApps(AppModules(
+			kitchenApp,
+			[]mail.AppOption{mail.WithBackend(mailMem), mail.WithFrom("orders@example.com")},
+			auth.WithArgon2Config(hash.TestArgon2Config()),
+		)...),
+		testkit.WithConfig(func(c *config.Config) {
+			c.Tasks.RunWorkers = false
+		}),
+	}
+	opts = append(opts, extraOpts...)
+
+	ta := testkit.NewTestApp(t, opts...)
+
+	flows, ok := app.Resolve[*flow.Service](ta.Engine())
+	require.True(t, ok)
+	ids, ok := app.Resolve[*identity.Store](ta.Engine())
+	require.True(t, ok)
+	perms, ok := app.Resolve[*perm.Service](ta.Engine())
+	require.True(t, ok)
+	require.NoError(t, kitchenApp.SeedDemoData(t.Context(), flows, ids, perms))
+
+	taskMgr, ok := app.Resolve[*tasks.Manager](ta.Engine())
+	require.True(t, ok)
+
+	return &testKitchenEnv{
+		ta:      ta,
+		kitchen: kitchenApp,
+		devGW:   devGW,
+		mailMem: mailMem,
+		taskMgr: taskMgr,
+		clockMu: &clockMu,
+		now:     &curNow,
+	}
+}
+
+func loginToken(t *testing.T, ta *testkit.TestApp, email, password string) string {
+	t.Helper()
+	type authResp struct {
+		SessionToken string `json:"session_token"`
+	}
+	res, resp := testkit.Post[authResp](t, ta.Client(), "/auth/login", map[string]any{
+		"email":    email,
+		"password": password,
+	})
+	resp.RequireStatus(t, http.StatusOK)
+	require.NotEmpty(t, res.SessionToken)
+	return res.SessionToken
+}
+
+func registerToken(t *testing.T, ta *testkit.TestApp, email, password string) string {
+	t.Helper()
+	type authResp struct {
+		SessionToken string `json:"session_token"`
+	}
+	res, resp := testkit.Post[authResp](t, ta.Client(), "/auth/register", map[string]any{
+		"email":    email,
+		"password": password,
+	})
+	resp.RequireStatus(t, http.StatusCreated)
+	require.NotEmpty(t, res.SessionToken)
+	return res.SessionToken
+}
+
+func findMenuItemBySlug(t *testing.T, menu ListMenuResponse, slug string) MenuItem {
+	t.Helper()
+	for _, it := range menu.Items {
+		if it.Slug == slug {
+			return it
+		}
+	}
+	t.Fatalf("menu item %q not found", slug)
+	return MenuItem{}
+}
+
+func findOptionByName(t *testing.T, item MenuItem, optName string) MenuModifierOption {
+	t.Helper()
+	for _, g := range item.ModifierGroups {
+		for _, o := range g.Options {
+			if o.Name == optName {
+				return o
+			}
+		}
+	}
+	t.Fatalf("modifier option %q not found on %s", optName, item.Slug)
+	return MenuModifierOption{}
+}
+
+func TestDaypartCutoffEnforcement(t *testing.T) {
+	t.Parallel()
+
+	// 08:30 America/New_York (EDT = UTC-4 -> 12:30 UTC): Breakfast & All-Day active; Dinner inactive.
+	env := newTestKitchenApp(t, time.Date(2026, 6, 1, 12, 30, 0, 0, time.UTC))
+	dinerTok := loginToken(t, env.ta, seedDinerEmail, seedDinerPassword)
+	dinerClient := env.ta.Client().WithBearerToken(dinerTok)
+
+	menu, resp := testkit.Get[ListMenuResponse](t, dinerClient, "/api/v1/menu")
+	resp.RequireStatus(t, http.StatusOK)
+	require.Len(t, menu.Items, 6)
+
+	breakfast := findMenuItemBySlug(t, menu, "brioche-breakfast-sandwich")
+	dinner := findMenuItemBySlug(t, menu, "woodfired-margherita-pizza")
+	allDay := findMenuItemBySlug(t, menu, "house-smash-burger")
+
+	assert.True(t, breakfast.AvailableNow)
+	assert.Empty(t, breakfast.NextAvailableLabel)
+	assert.True(t, allDay.AvailableNow)
+	assert.False(t, dinner.AvailableNow)
+	assert.Contains(t, dinner.NextAvailableLabel, "4:00 PM")
+
+	// Adding off-daypart Dinner pizza during Breakfast must fail with 422.
+	crustOpt := findOptionByName(t, dinner, "72-Hour Sourdough")
+	badResp := dinerClient.Post(t, "/api/v1/cart/items", map[string]any{
+		"menu_item_id":        dinner.ID,
+		"quantity":            1,
+		"selected_option_ids": []string{crustOpt.ID},
+	})
+	badResp.RequireStatus(t, http.StatusUnprocessableEntity)
+
+	// Adding Breakfast sandwich during Breakfast succeeds.
+	eggOpt := findOptionByName(t, breakfast, "Soft Scramble")
+	cart, addResp := testkit.Post[CartView](t, dinerClient, "/api/v1/cart/items", map[string]any{
+		"menu_item_id":        breakfast.ID,
+		"quantity":            1,
+		"selected_option_ids": []string{eggOpt.ID},
+	})
+	addResp.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, int64(1), cart.ItemCount)
+
+	// Advance clock past Breakfast cutoff to 17:30 EDT (21:30 UTC): checkout of Breakfast item must now be rejected.
+	env.setNow(time.Date(2026, 6, 1, 21, 30, 0, 0, time.UTC))
+	lateCheckout := dinerClient.Post(t, "/api/v1/checkout", map[string]any{
+		"email":      seedDinerEmail,
+		"order_mode": "pickup",
+	})
+	lateCheckout.RequireStatus(t, http.StatusUnprocessableEntity)
+}
+
+func TestModifierValidationAndExactPricing(t *testing.T) {
+	t.Parallel()
+
+	env := newTestKitchenApp(t, time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC))
+	dinerTok := loginToken(t, env.ta, seedDinerEmail, seedDinerPassword)
+	dinerClient := env.ta.Client().WithBearerToken(dinerTok)
+
+	menu, resp := testkit.Get[ListMenuResponse](t, dinerClient, "/api/v1/menu")
+	resp.RequireStatus(t, http.StatusOK)
+
+	burger := findMenuItemBySlug(t, menu, "house-smash-burger") // $15.50 base
+	american := findOptionByName(t, burger, "American Cheese")  // +$0.00
+	cheddar := findOptionByName(t, burger, "Aged Sharp Cheddar") // +$1.00
+	bacon := findOptionByName(t, burger, "Thick-Cut Bacon")      // +$2.50
+	truffle := findOptionByName(t, burger, "Black Truffle Butter") // unavailable
+
+	// Missing required Cheese selection (min_select=1) -> 422.
+	r1 := dinerClient.Post(t, "/api/v1/cart/items", map[string]any{
+		"menu_item_id":        burger.ID,
+		"quantity":            1,
+		"selected_option_ids": []string{bacon.ID},
+	})
+	r1.RequireStatus(t, http.StatusUnprocessableEntity)
+
+	// Exceeding max_select=1 on Cheese -> 422.
+	r2 := dinerClient.Post(t, "/api/v1/cart/items", map[string]any{
+		"menu_item_id":        burger.ID,
+		"quantity":            1,
+		"selected_option_ids": []string{american.ID, cheddar.ID},
+	})
+	r2.RequireStatus(t, http.StatusUnprocessableEntity)
+
+	// Selecting unavailable option -> 422.
+	r3 := dinerClient.Post(t, "/api/v1/cart/items", map[string]any{
+		"menu_item_id":        burger.ID,
+		"quantity":            1,
+		"selected_option_ids": []string{american.ID, truffle.ID},
+	})
+	r3.RequireStatus(t, http.StatusUnprocessableEntity)
+
+	// Valid selection: $15.50 + $1.00 (cheddar) + $2.50 (bacon) = $19.00 unit * 2 = $38.00 subtotal.
+	cart, addResp := testkit.Post[CartView](t, dinerClient, "/api/v1/cart/items", map[string]any{
+		"menu_item_id":        burger.ID,
+		"quantity":            2,
+		"selected_option_ids": []string{cheddar.ID, bacon.ID},
+	})
+	addResp.RequireStatus(t, http.StatusCreated)
+	require.Len(t, cart.Items, 1)
+	assert.Equal(t, int64(1900), cart.Items[0].UnitPriceCents)
+	assert.Equal(t, int64(3800), cart.Items[0].LineTotalCents)
+	assert.Equal(t, int64(3800), cart.Pricing.SubtotalCents)
+	assert.Equal(t, "$38.00", cart.Pricing.SubtotalDisplay)
+}
+
+func TestDeliveryZoneAndMinOrderEnforcement(t *testing.T) {
+	t.Parallel()
+
+	env := newTestKitchenApp(t, time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC))
+	dinerTok := loginToken(t, env.ta, seedDinerEmail, seedDinerPassword)
+	dinerClient := env.ta.Client().WithBearerToken(dinerTok)
+
+	// Inner radius point matches inner-radius ($3.99 fee, $15.00 min order).
+	innerRes, r1 := testkit.Post[ZoneCheckResult](t, dinerClient, "/api/v1/zones/check", map[string]any{
+		"lat": 37.7790,
+		"lng": -122.4194,
+	})
+	r1.RequireStatus(t, http.StatusOK)
+	assert.True(t, innerRes.Deliverable)
+	assert.Equal(t, "inner-radius", innerRes.Zone.Slug)
+	assert.Equal(t, int64(399), innerRes.Zone.DeliveryFeeCents)
+	assert.Equal(t, int64(1500), innerRes.Zone.MinOrderCents)
+
+	// Extended polygon point outside inner radius matches extended-polygon ($6.99 fee, $25.00 min order).
+	extRes, r2 := testkit.Post[ZoneCheckResult](t, dinerClient, "/api/v1/zones/check", map[string]any{
+		"lat": 37.8100,
+		"lng": -122.4194,
+	})
+	r2.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, "extended-polygon", extRes.Zone.Slug)
+	assert.Equal(t, int64(699), extRes.Zone.DeliveryFeeCents)
+	assert.Equal(t, int64(2500), extRes.Zone.MinOrderCents)
+
+	// Outside all zones -> 422.
+	outResp := dinerClient.Post(t, "/api/v1/zones/check", map[string]any{
+		"lat": 37.9500,
+		"lng": -122.4194,
+	})
+	outResp.RequireStatus(t, http.StatusUnprocessableEntity)
+
+	// Add 1 burger ($15.50): below Extended Polygon's $25.00 min order -> checkout rejected with 422.
+	menu, _ := testkit.Get[ListMenuResponse](t, dinerClient, "/api/v1/menu")
+	burger := findMenuItemBySlug(t, menu, "house-smash-burger")
+	american := findOptionByName(t, burger, "American Cheese")
+	_, addResp := testkit.Post[CartView](t, dinerClient, "/api/v1/cart/items", map[string]any{
+		"menu_item_id":        burger.ID,
+		"quantity":            1,
+		"selected_option_ids": []string{american.ID},
+	})
+	addResp.RequireStatus(t, http.StatusCreated)
+
+	belowMinResp := dinerClient.Post(t, "/api/v1/checkout", map[string]any{
+		"email":      seedDinerEmail,
+		"order_mode": "delivery",
+		"lat":        37.8100,
+		"lng":        -122.4194,
+		"delivery_address": map[string]any{
+			"line1": "900 Bay St", "city": "San Francisco", "state": "CA", "postal_code": "94109",
+		},
+	})
+	belowMinResp.RequireStatus(t, http.StatusUnprocessableEntity)
+
+	// Same $15.50 cart inside Inner Radius ($15.00 min) succeeds with exact server-computed totals.
+	checkoutRes, okResp := testkit.Post[CheckoutResult](t, dinerClient, "/api/v1/checkout", map[string]any{
+		"email":      seedDinerEmail,
+		"order_mode": "delivery",
+		"lat":        37.7790,
+		"lng":        -122.4194,
+		"tip_bps":    2000, // 20% of $15.50 = $3.10
+		"delivery_address": map[string]any{
+			"line1": "123 Market St", "city": "San Francisco", "state": "CA", "postal_code": "94103",
+		},
+	})
+	okResp.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, dispatch.ModeDelivery, checkoutRes.Order.OrderMode)
+	assert.Equal(t, dispatch.StatusReceived, checkoutRes.Order.Status)
+	assert.Equal(t, "paid", checkoutRes.Order.PaymentStatus)
+	assert.Equal(t, int64(1550), checkoutRes.Order.SubtotalCents)
+	assert.Equal(t, int64(399), checkoutRes.Order.DeliveryFeeCents)
+	assert.Equal(t, int64(310), checkoutRes.Order.TipCents)
+	assert.Equal(t, checkoutRes.Order.SubtotalCents+checkoutRes.Order.DeliveryFeeCents+checkoutRes.Order.TaxCents+checkoutRes.Order.TipCents, checkoutRes.Order.TotalCents)
+
+	// Drain background tasks and confirm receipt email was delivered.
+	worker := env.taskMgr.NewWorker(tasks.WorkerConfig{})
+	for {
+		ran, runErr := worker.RunOnce(t.Context())
+		require.NoError(t, runErr)
+		if !ran {
+			break
+		}
+	}
+	receipt, found := env.mailMem.LastTo(seedDinerEmail)
+	require.True(t, found, "expected order confirmation email in mail.MemoryBackend")
+	assert.Contains(t, receipt.Subject, checkoutRes.Order.OrderNumber)
+	assert.Contains(t, receipt.TextBody, checkoutRes.Order.TotalDisplay)
+}
+
+func TestKitchenLoadThrottlingAndPause(t *testing.T) {
+	t.Parallel()
+
+	env := newTestKitchenApp(t, time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC))
+	dinerTok := loginToken(t, env.ta, seedDinerEmail, seedDinerPassword)
+	kitchenTok := loginToken(t, env.ta, seedKitchenEmail, seedKitchenPassword)
+	dinerClient := env.ta.Client().WithBearerToken(dinerTok)
+	kitchenClient := env.ta.Client().WithBearerToken(kitchenTok)
+
+	// Configure tight throttle curve: base 15m, threshold 1, +5m per ticket above 1, pause at 3 active.
+	_, patchResp := testkit.Patch[KitchenSettings](t, kitchenClient, "/api/v1/kitchen/throttle", map[string]any{
+		"base_prep_minutes":       15,
+		"active_threshold":        1,
+		"step_tickets":            1,
+		"penalty_minutes":         5,
+		"max_prep_minutes":        40,
+		"pause_at_active_tickets": 3,
+	})
+	patchResp.RequireStatus(t, http.StatusOK)
+
+	menu, _ := testkit.Get[ListMenuResponse](t, dinerClient, "/api/v1/menu")
+	burger := findMenuItemBySlug(t, menu, "house-smash-burger")
+	american := findOptionByName(t, burger, "American Cheese")
+
+	placePickup := func() (CheckoutResult, *testkit.Response) {
+		_, r := testkit.Post[CartView](t, dinerClient, "/api/v1/cart/items", map[string]any{
+			"menu_item_id":        burger.ID,
+			"quantity":            1,
+			"selected_option_ids": []string{american.ID},
+		})
+		r.RequireStatus(t, http.StatusCreated)
+		resp := dinerClient.Post(t, "/api/v1/checkout", map[string]any{
+			"email":      seedDinerEmail,
+			"order_mode": "pickup",
+		})
+		if resp.StatusCode == http.StatusCreated {
+			return testkit.Decode[CheckoutResult](t, resp), resp
+		}
+		return CheckoutResult{}, resp
+	}
+
+	// Order 1 (0 active -> 15m)
+	o1, r1 := placePickup()
+	r1.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, 15, o1.Order.QuotedETAMinutes)
+
+	// Order 2 (1 active == threshold -> 15m)
+	o2, r2 := placePickup()
+	r2.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, 15, o2.Order.QuotedETAMinutes)
+
+	// Order 3 (2 active > threshold 1 -> +5m throttle = 20m)
+	o3, r3 := placePickup()
+	r3.RequireStatus(t, http.StatusCreated)
+	assert.Equal(t, 20, o3.Order.QuotedETAMinutes)
+
+	// Order 4 (3 active >= pause_at_active_tickets 3 -> 503 Service Unavailable)
+	_, r4 := placePickup()
+	r4.RequireStatus(t, http.StatusServiceUnavailable)
+}
+
+func TestSSELiveKDSUpdatesAndTopicAuthorization(t *testing.T) {
+	t.Parallel()
+
+	env := newTestKitchenApp(t, time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC))
+	dinerTok := loginToken(t, env.ta, seedDinerEmail, seedDinerPassword)
+	kitchenTok := loginToken(t, env.ta, seedKitchenEmail, seedKitchenPassword)
+	otherDinerTok := registerToken(t, env.ta, "other-diner@example.com", "butterfly-other-pass")
+
+	dinerClient := env.ta.Client().WithBearerToken(dinerTok)
+	otherClient := env.ta.Client().WithBearerToken(otherDinerTok)
+	kitchenClient := env.ta.Client().WithBearerToken(kitchenTok)
+
+	// Place an order as demo diner.
+	menu, _ := testkit.Get[ListMenuResponse](t, dinerClient, "/api/v1/menu")
+	burger := findMenuItemBySlug(t, menu, "house-smash-burger")
+	american := findOptionByName(t, burger, "American Cheese")
+	_, addResp := testkit.Post[CartView](t, dinerClient, "/api/v1/cart/items", map[string]any{
+		"menu_item_id":        burger.ID,
+		"quantity":            1,
+		"selected_option_ids": []string{american.ID},
+	})
+	addResp.RequireStatus(t, http.StatusCreated)
+
+	checkoutRes, coResp := testkit.Post[CheckoutResult](t, dinerClient, "/api/v1/checkout", map[string]any{
+		"email":      seedDinerEmail,
+		"order_mode": "delivery",
+		"lat":        37.7790,
+		"lng":        -122.4194,
+	})
+	coResp.RequireStatus(t, http.StatusCreated)
+	orderID := checkoutRes.Order.ID
+
+	// 1. RBAC: Non-staff diner gets 403 on all /api/v1/kitchen/* endpoints.
+	dinerClient.Get(t, "/api/v1/kitchen/tickets").RequireStatus(t, http.StatusForbidden)
+	dinerClient.Post(t, "/api/v1/kitchen/tickets/"+orderID+"/advance", nil).RequireStatus(t, http.StatusForbidden)
+	dinerClient.Patch(t, "/api/v1/kitchen/throttle", map[string]any{"manual_paused": true}).RequireStatus(t, http.StatusForbidden)
+
+	// 2. BOLA: Other diner gets 403 on GET /api/v1/orders/{id}, while owner and kitchen staff get 200.
+	otherClient.Get(t, "/api/v1/orders/"+orderID).RequireStatus(t, http.StatusForbidden)
+	dinerClient.Get(t, "/api/v1/orders/"+orderID).RequireStatus(t, http.StatusOK)
+	kitchenClient.Get(t, "/api/v1/orders/"+orderID).RequireStatus(t, http.StatusOK)
+
+	// 3. SSE Topic Authorization & Live Delivery via real HTTP server.
+	srv := httptest.NewServer(env.ta.Router())
+	defer srv.Close()
+
+	// Unauthorized SSE topic subscriptions rejected with 403 / 401.
+	checkSSEStatus := func(token, topic string, want int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/realtime/events?topic="+topic, nil)
+		require.NoError(t, err)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, want, resp.StatusCode)
+	}
+
+	checkSSEStatus("", "kds:tickets", http.StatusUnauthorized)
+	checkSSEStatus(dinerTok, "kds:tickets", http.StatusForbidden)
+	checkSSEStatus(otherDinerTok, "order:"+orderID, http.StatusForbidden)
+
+	// Open live SSE streams for kitchen staff ("kds:tickets") and order owner ("order:<id>").
+	openSSE := func(token, topic string) (context.CancelFunc, <-chan string) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/realtime/events?topic="+topic, nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		resp, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		eventsCh := make(chan string, 16)
+		go func() {
+			defer func() {
+				_ = resp.Body.Close()
+				close(eventsCh)
+			}()
+			sc := bufio.NewScanner(resp.Body)
+			var frame strings.Builder
+			for sc.Scan() {
+				line := sc.Text()
+				if line == "" {
+					if frame.Len() > 0 {
+						eventsCh <- frame.String()
+						frame.Reset()
+					}
+					continue
+				}
+				frame.WriteString(line)
+				frame.WriteByte('\n')
+			}
+		}()
+		return cancel, eventsCh
+	}
+
+	cancelKDS, kdsCh := openSSE(kitchenTok, "kds:tickets")
+	defer cancelKDS()
+	cancelOrder, orderCh := openSSE(dinerTok, "order:"+orderID)
+	defer cancelOrder()
+
+	waitForEvent := func(ch <-chan string, wantEvent string) string {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case frame, ok := <-ch:
+				require.True(t, ok, "SSE stream closed before receiving %s", wantEvent)
+				if strings.Contains(frame, "event: "+wantEvent) {
+					return frame
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for SSE event %q", wantEvent)
+			}
+		}
+	}
+
+	// Drain initial `: connected` frame on both streams so subscriptions are live.
+	select {
+	case <-kdsCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("kds SSE did not connect")
+	}
+	select {
+	case <-orderCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("order SSE did not connect")
+	}
+
+	// Kitchen staff bumps ticket: received -> prepping (auto-advance with empty JSON object).
+	bumped, bumpResp := testkit.Post[Order](t, kitchenClient, "/api/v1/kitchen/tickets/"+orderID+"/advance", map[string]any{})
+	bumpResp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, dispatch.StatusPrepping, bumped.Status)
+	assert.NotEmpty(t, bumped.PreppingAt)
+
+	kdsFrame := waitForEvent(kdsCh, "order.updated")
+	orderFrame := waitForEvent(orderCh, "order.updated")
+	assert.Contains(t, kdsFrame, `"status":"prepping"`)
+	assert.Contains(t, orderFrame, `"status":"prepping"`)
+
+	// Verify JSON data payload parses cleanly.
+	for _, line := range strings.Split(orderFrame, "\n") {
+		if strings.HasPrefix(line, "data: ") {
+			var envl struct {
+				Event string            `json:"event"`
+				Data  OrderEventPayload `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &envl))
+			assert.Equal(t, orderID, envl.Data.OrderID)
+			assert.Equal(t, dispatch.StatusPrepping, envl.Data.Status)
+		}
+	}
+}
+
+func TestGuestCartMergeAndDeployCheck(t *testing.T) {
+	t.Parallel()
+
+	env := newTestKitchenApp(t, time.Date(2026, 6, 1, 16, 0, 0, 0, time.UTC))
+	menu, _ := testkit.Get[ListMenuResponse](t, env.ta.Client(), "/api/v1/menu")
+	burger := findMenuItemBySlug(t, menu, "house-smash-burger")
+	american := findOptionByName(t, burger, "American Cheese")
+
+	// Guest adds item and receives signed X-Cart-Token.
+	guestCart, addResp := testkit.Post[CartView](t, env.ta.Client(), "/api/v1/cart/items", map[string]any{
+		"menu_item_id":        burger.ID,
+		"quantity":            1,
+		"selected_option_ids": []string{american.ID},
+	})
+	addResp.RequireStatus(t, http.StatusCreated)
+	require.NotEmpty(t, guestCart.GuestToken)
+
+	// Diner logs in and fetches cart carrying guest token -> automatically merged!
+	dinerTok := loginToken(t, env.ta, seedDinerEmail, seedDinerPassword)
+	merged, getResp := testkit.Get[CartView](
+		t,
+		env.ta.Client().WithBearerToken(dinerTok).WithHeader(guestCartHeader, guestCart.GuestToken),
+		"/api/v1/cart",
+	)
+	getResp.RequireStatus(t, http.StatusOK)
+	assert.Equal(t, int64(1), merged.ItemCount)
+
+	// Deploy check commerce.E001 must flag DevGateway under --deploy.
+	reg := checks.NewRegistry()
+	require.NoError(t, env.kitchen.RegisterChecks(reg))
+	report := reg.Run(t.Context(), env.ta.Engine(), checks.RunOptions{Deploy: true})
+	foundE001 := false
+	for _, m := range report.Messages {
+		if m.ID == "commerce.E001" && m.Severity >= checks.SeverityError {
+			foundE001 = true
+		}
+	}
+	assert.True(t, foundE001, "expected deploy check commerce.E001 to flag DevGateway in production")
+}

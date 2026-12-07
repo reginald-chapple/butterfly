@@ -1,0 +1,7 @@
+{{ define "modal_price" }}
+{{ if .Data.ErrorText }}
+  <span class="bf-field-error">{{ .Data.ErrorText }}</span>
+{{ else }}
+  <strong>Unit: {{ .Data.UnitDisplay }} &middot; Line Total: {{ .Data.LineDisplay }}</strong>
+{{ end }}
+{{ end }}
